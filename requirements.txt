@@ -30,8 +30,7 @@ sqlalchemy==2.0.51
 motor==3.7.0
 pymongo==4.11.3
 
-# Vector DBs (kept for existing infrastructure)
-weaviate-client==4.14.1
+# Vector DB
 opensearch-py==2.8.0
 
 # Auth

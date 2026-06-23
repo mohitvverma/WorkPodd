@@ -10,7 +10,7 @@ from os.path import expanduser, isfile
 from tempfile import NamedTemporaryFile
 from typing import Any, IO, Dict, List, Optional, Tuple
 
-from langchain_community.document_loaders import TextLoader
+from langchain_community.document_loaders import TextLoader, PyPDFLoader
 
 from langchain_core.documents import Document
 from langchain_core.document_loaders import BaseLoader
@@ -56,7 +56,8 @@ class URLDownloaderMixin:
 
 class FileLoader(BaseLoader):
     LOADER_MAP = {
-        "txt": TextLoader
+        "txt": TextLoader,
+        "pdf": PyPDFLoader,
     }
 
     def __init__(self, file_path: str, process_type: str = "txt") -> None:
@@ -66,7 +67,7 @@ class FileLoader(BaseLoader):
 
     def validate_process_type(self) -> None:
         if self.process_type not in config_settings.ALLOWED_FILE_EXTENSIONS:
-            raise ValueError(f"Unsupported process type: {self.process_type}. Allowed type: txt")
+            raise ValueError(f"Unsupported process type: {self.process_type}. Allowed: {config_settings.ALLOWED_FILE_EXTENSIONS}")
 
     def validate_file_path(self) -> None:
         if not path.isfile(self.file_path):

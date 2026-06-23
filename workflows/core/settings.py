@@ -12,7 +12,6 @@ load_dotenv()
 
 
 class VectorDBServiceType(str, Enum):
-    WEAVIATE = "weaviate"
     OPENSEARCH = "opensearch"
 
 
@@ -46,7 +45,7 @@ class Settings(BaseSettings):
     AWS_PROFILE_NAME: str = os.environ.get("AWS_PROFILE_NAME", "default")
 
     # File Processing Configuration
-    ALLOWED_FILE_EXTENSIONS: List[str] = ["txt"]
+    ALLOWED_FILE_EXTENSIONS: List[str] = ["txt", "pdf"]
 
     # Chunking Configuration
     CHUNK_SIZE: int = int(os.environ.get("CHUNK_SIZE", 2000))
@@ -170,6 +169,9 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = os.environ.get("JWT_ALGORITHM", "HS256")
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.environ.get("JWT_ACCESS_TOKEN_EXPIRE_MINUTES", 60))
 
+    # TTS Configuration (edge-tts, no API key required)
+    TTS_VOICE: str = os.environ.get("TTS_VOICE", "en-US-AriaNeural")
+
     # Auth Configuration
     AUTH_PASSWORD_MIN_LENGTH: int = int(os.environ.get("AUTH_PASSWORD_MIN_LENGTH", 8))
 
@@ -250,8 +252,11 @@ class Settings(BaseSettings):
     TEXT_TO_SQL_SQLITE_PATH: str = os.environ.get("TEXT_TO_SQL_SQLITE_PATH", "")
     TEXT_TO_SQL_EXTRACT_ALL_TABLES: bool = True
     TEXT_TO_SQL_TABLES_NAME: List[str] = []
+    TOOL_SQL_TABLES_NAME: List[str] = []
 
-
+    POLICY_OPENSEARCH_INDEX_NAME: str = os.environ.get("POLICY_OPENSEARCH_INDEX_NAME", "test_wp")
+    POLICY_S3_BUCKET: str = os.environ.get("POLICY_S3_BUCKET", "mohit-temp")
+    POLICY_S3_PREFIX: str = os.environ.get("POLICY_S3_PREFIX", "policy-documents/")
 
     # Redshift AWS Credentials (separate from Bedrock)
     REDSHIFT_AWS_ACCESS_KEY_ID: str = os.environ.get("REDSHIFT_AWS_ACCESS_KEY_ID", "")
@@ -327,6 +332,12 @@ class Settings(BaseSettings):
     MODEL_CONTEXT_WINDOW: int = int(os.environ.get("MODEL_CONTEXT_WINDOW", 200000))
 
     AWS_REGION: str = os.environ.get("AWS_REGION", "us-east-1")
+
+    # LangSmith Observability Configuration
+    LANGSMITH_TRACING: str = os.environ.get("LANGSMITH_TRACING", "false")
+    LANGSMITH_ENDPOINT: str = os.environ.get("LANGSMITH_ENDPOINT", "https://api.smith.langchain.com")
+    LANGSMITH_API_KEY: str = os.environ.get("LANGSMITH_API_KEY", "")
+    LANGSMITH_PROJECT: str = os.environ.get("LANGSMITH_PROJECT", "default")
 
     # Prompt Caching Configuration
     ENABLE_PROMPT_CACHING: bool = str(os.environ.get("ENABLE_PROMPT_CACHING", "true")).lower() in {"true", "1", "yes"}

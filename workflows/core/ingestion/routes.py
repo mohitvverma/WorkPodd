@@ -1,11 +1,14 @@
 import asyncio
 import os
 from pathlib import Path
-from fastapi import APIRouter, HTTPException
-
 from typing import List, Union
 
+import boto3
+from loguru import logger
+from fastapi import APIRouter, HTTPException
+
 from workflows.core.models import ProcessStatusEnum
+from workflows.core.settings import config_settings
 from workflows.core.ingestion.utils import load_file_push_to_db
 from workflows.core.ingestion.models import IngestionRequestDto, IngestionResponseDto
 
@@ -99,31 +102,34 @@ async def ingest_doc(
         return failed_list
 
 
-if __name__ == "__main__":
-    project_root = Path(__file__).parent.parent.parent.parent.resolve()
-    transcripts_folder = os.environ.get(
-        "TRANSCRIPTS_FOLDER",
-        str(project_root / "transcripts")
-    )
-    namespaces = os.environ.get("INGESTION_NAMESPACES", "default").split(",")
 
-    if not Path(transcripts_folder).exists():
-        print(f"Transcripts folder not found: {transcripts_folder}")
-        print("Please set TRANSCRIPTS_FOLDER environment variable or create the folder.")
-        exit(1)
 
-    transcript_files = [f for f in os.listdir(transcripts_folder) if f.endswith('.txt')]
-    all_requests = []
+@router.get("/documents")
+async def list_ingested_documents():
+    """List documents stored in the policy S3 bucket."""
+    bucket = config_settings.POLICY_S3_BUCKET
+    prefix = config_settings.POLICY_S3_PREFIX
 
-    for namespace in namespaces:
-        for transcript_file in transcript_files:
-            file_path = str(Path(transcripts_folder) / transcript_file)
-            request = IngestionRequestDto(
-                pre_signed_url=file_path,
-                file_name=transcript_file,
-                file_type="txt",
-                namespace_name=namespace.strip(),
-            )
-            all_requests.append(request)
+    try:
+        s3 = boto3.client("s3", region_name="us-east-1")
+        response = s3.list_objects_v2(Bucket=bucket, Prefix=prefix)
+        contents = response.get("Contents", [])
 
-    asyncio.run(ingest_doc(all_requests))
+        documents = []
+        for obj in contents:
+            key = obj["Key"]
+            if key == prefix:
+                continue
+            documents.append({
+                "filename": key.replace(prefix, ""),
+                "s3_key": key,
+                "size_bytes": obj["Size"],
+                "last_modified": obj["LastModified"].isoformat(),
+            })
+
+        return {"documents": documents, "count": len(documents), "bucket": bucket}
+
+    except Exception as e:
+        logger.error(f"[ADMIN] Error listing documents: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to list documents: {str(e)}")
+

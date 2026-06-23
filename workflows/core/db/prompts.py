@@ -1,3 +1,5 @@
+from typing import Dict
+
 from loguru import logger
 from langchain_core.prompts import PromptTemplate
 
@@ -7,59 +9,75 @@ from workflows.core.settings import config_settings, DatabaseType
 GENERIC_BUSINESS_GUIDELINES_TEMPLATE = """
 ## BUSINESS CONTEXT
 
-This database stores call center analytics data. Use the schema provided to understand
-the tables and columns. Generate SQL that answers the user's question accurately and efficiently.
+This database stores e-commerce order and returns data (table: ecommerce_returns).
+Use the schema provided to understand the tables and columns. Generate SQL that answers
+the user's question accurately and efficiently.
 
 ### DATA TYPE AWARENESS
 {type_casting_rules}
 
-### COLUMN TYPE RULES (CRITICAL — from actual database schema):
-- call_end_utc: TIMESTAMP WITHOUT TIME ZONE — the call timestamp. Use this for ALL date/time filtering, DATE_TRUNC, BETWEEN, and comparisons. NO CAST needed.
-- call_start_utc: TIME WITHOUT TIME ZONE (time-of-day only, no date). Do NOT use for date filtering or DATE_TRUNC — it has no date component. Use call_end_utc for any date-based query.
-- call_duration_s, agent_talk_time_s, customer_talk_time_s: NUMERIC (seconds) — use directly in AVG, SUM, arithmetic. NO CAST needed.
-- talk_ratio_agent_pct, talk_ratio_customer_pct: NUMERIC (0–100 scale, already a percentage) — use directly, no multiplication needed.
-- silence_percent: NUMERIC stored as a 0–1 FRACTION (e.g. 0.09 means 9%). ALWAYS multiply by 100 when displaying as a percentage: ROUND(AVG(silence_percent) * 100, 2). NEVER use silence_percent * 100 * 100.
-- first_agent_response_s, overlap_interruption_count, hold_count_estimated, filler_word_count, uncertainty_count, proactive_count: NUMERIC — use directly in AVG, SUM, arithmetic. NO CAST needed.
-- misdirected_call, escalation_detected: BOOLEAN — use = TRUE or = FALSE. NEVER compare as strings.
-- uncertainty_instances, proactive_instances, misdirected_evidence, journey_mapping, voc_quotes: JSONB.
-  Use ->> for text extraction, jsonb_array_elements() for array expansion.
-- department: TEXT with trailing spaces in some rows — ALWAYS use TRIM(department) in GROUP BY and WHERE clauses.
-- All other text columns (sentiment_overall, sentiment_start, sentiment_end, sentiment_delta,
-  empathy_quality_label, call_disposition, resolution_status, direction, language, call_reason,
-  agent_name, supervisor_name, product_line, etc.): TEXT.
-  Use ILIKE for case-insensitive comparisons. Use = for exact match.
-- audio_duration, silence_time: TEXT (not numeric) — CAST to NUMERIC or INTERVAL if arithmetic is needed.
+### COLUMN TYPE RULES (CRITICAL — from actual database schema for ecommerce_returns):
+- order_date: DATE — use directly in comparisons, DATE_TRUNC, BETWEEN. No CAST needed. Use for all date-based filtering.
+- delivered_date: DATE — delivery date. Nullable (NULL means not yet delivered). No CAST needed.
+- product_price: NUMERIC — unit price. Use directly in AVG, SUM, arithmetic. No CAST needed.
+- order_quantity: INTEGER — number of units ordered.
+- discount_applied: NUMERIC — discount amount in USD. No CAST needed.
+- order_value: NUMERIC — total order value after discount. No CAST needed.
+- return_cost: NUMERIC — logistics cost of the return. 0 if not returned.
+- profit_loss: NUMERIC — net profit or loss. Can be negative.
+- co2_emissions, packaging_waste, co2_saved, waste_avoided: NUMERIC — sustainability metrics.
+- days_to_return: INTEGER — days between order and return. NULL or 0 if not returned.
+- user_age: INTEGER — customer age.
+- is_flagged: BOOLEAN — TRUE if customer account is flagged. Use = TRUE or = FALSE. NEVER compare as string.
+- is_digital: BOOLEAN — TRUE if product is a digital/subscription product. Use = TRUE or = FALSE.
+- return_status: TEXT — values are exactly 'Returned' or 'Not Returned'. Case-sensitive.
+- return_reason: TEXT — values are 'Defective', 'Changed Mind', 'Wrong Item', 'Size Issue', 'No Return'. 'No Return' means not returned.
+- order_status: TEXT — values are 'delivered' or 'returned' (lowercase).
+- account_tier: TEXT — values are 'standard', 'premium', 'vip' (lowercase).
+- product_category: TEXT — values are 'Clothing', 'Electronics', 'Books', 'Toys', 'Home Appliances'.
+- payment_method: TEXT — values are 'Wallet', 'COD', 'Credit Card', 'Debit Card'.
+- shipping_method: TEXT — values are 'Next-Day', 'Express', 'Standard'.
+- user_gender: TEXT — values are 'Male', 'Female'.
+- currency: TEXT — always 'USD'.
+- All other text columns (order_id, product_id, user_id, user_location, customer_name, customer_email, product_name, order_number): TEXT. Use ILIKE for case-insensitive comparisons.
 
 ### NULL HANDLING
-- Many columns are nullable. Use COALESCE() for display and WHERE col IS NOT NULL to exclude nulls from aggregations when appropriate.
-- COUNT(*) counts all rows including nulls. COUNT(column) excludes nulls for that column.
+- Most columns are nullable. Use COALESCE() for display and WHERE col IS NOT NULL to exclude nulls from aggregations when appropriate.
+- days_to_return is 0 for non-returned items — filter with WHERE return_status = 'Returned' when computing return-only metrics.
+- delivered_date can be NULL — filter with WHERE delivered_date IS NOT NULL when computing delivery-based metrics.
+- COUNT(*) counts all rows. COUNT(column) excludes nulls for that column.
 
 ### BUSINESS SEMANTICS (column value meanings)
-- resolution_status = 'Not Resolved' means the issue was NOT resolved. Only 'Fully Resolved' and 'Partially Resolved' indicate any resolution. Do NOT treat 'Not Resolved' as a resolved outcome.
-- resolution_rate = calls with resolution_status IN ('Fully Resolved', 'Partially Resolved') divided by total calls.
-- escalation_detected = TRUE means the call was escalated. This is independent of resolution_status.
+- return_status = 'Returned' means the item was returned. 'Not Returned' means it was not.
+- return_reason = 'No Return' is only present when return_status = 'Not Returned' — do NOT count as a return reason.
+- return_rate = COUNT(*) FILTER (WHERE return_status = 'Returned') / NULLIF(COUNT(*), 0) — computed per group.
+- profit_loss can be negative for returned items where return_cost exceeds order_value.
+- order_status mirrors return_status: 'returned' = was returned, 'delivered' = not returned.
+- is_flagged = TRUE indicates the customer has been flagged for excessive returns or fraud.
+- is_digital = TRUE indicates a non-returnable digital product or subscription.
 
 ### DEFENSIVE QUERY PRACTICES
 1. Use ROUND() for all percentage and decimal outputs
 2. Use COALESCE() for nullable display columns
 3. Use NULLIF(denominator, 0) to prevent division by zero
-4. Check for NULL values before calculations
+4. Always filter return_reason != 'No Return' when analysing return reasons
 5. Use appropriate aggregate functions: COUNT(*), AVG(), SUM(), MIN(), MAX()
 
 ### MANDATORY QUERY RULES
 
 #### AGGREGATION (CRITICAL):
-When asked for averages, scores, or rates:
+When asked for averages, rates, or distributions:
 - ALWAYS use AVG() — NEVER return a single row with ORDER BY ... LIMIT 1 as "the average"
 - ALWAYS use COUNT(*) or COUNT(DISTINCT col) for counts
 - ALWAYS use SUM() for totals
 - ALWAYS produce aggregated/grouped results — never SELECT * or raw row dumps
 - Every query MUST use GROUP BY, aggregate functions, or both
-- If a question implies listing individual records, still aggregate by the most relevant dimension (e.g., per agent, per department, per week)
+- If a question implies listing individual records, still aggregate by the most relevant dimension (e.g., per category, per tier, per month)
 - The output should be a concise summary, not a raw data export
 
 #### DATE FILTERS — APPLY ONLY WHEN A TIME PERIOD IS REQUESTED:
-- Apply date/time filters when the user mentions a time period — explicitly (e.g. "last 30 days", "Q1", specific dates) or via vague-but-inferable phrasing (e.g. "recently", "lately", "this week").
+- Apply date/time filters when the user mentions a time period — explicitly (e.g. "last 30 days", "Q1 2025", specific dates) or via vague-but-inferable phrasing (e.g. "recently", "this year").
+- Use order_date for order-based filtering. Use delivered_date for delivery-based filtering.
 - When the user gives no time clue at all, query ALL available data with no date constraints.
 - Adding unrequested date filters returns incomplete results and is wrong.
 
@@ -71,84 +89,81 @@ When asked for averages, scores, or rates:
 """
 
 
-SECTION_SQL_GENERATION_PROMPT = """
-You are a {database_type} SQL expert. Generate a single valid SELECT query for the following report section.
+
+
+TOOL_SQL_GENERATION_PROMPT = """
+You are a {database_type} SQL expert. Generate SELECT queries for ALL sections listed below.
 
 DATABASE SCHEMA:
 {schema}
 
-BUSINESS CONTEXT:
+BUSINESS GUIDELINES:
 {business_guidelines}
 
-SECTION: {section_name}
-DESCRIPTION: {section_description}
+SECTIONS:
+
+1. refund_lookup_customer_by_email
+   SELECT all columns from customers where lower(email) = lower({{customer_email}}).
+
+2. refund_lookup_customer_by_id
+   SELECT all columns from customers where id = {{customer_id}}.
+
+3. refund_lookup_order_by_number
+   SELECT all columns from orders where upper(order_number) = {{order_number}}.
+
+4. refund_lookup_order_by_id
+   SELECT all columns from orders where id = {{order_id}}.
+
+5. refund_get_customer_orders
+   SELECT all columns from orders where customer_id = {{customer_id}} ORDER BY ordered_at DESC LIMIT 20.
+
+6. refund_check_history
+   SELECT id, decision, denial_reason, amount_approved, requested_at, decided_at, reason
+   FROM refund_requests where order_id = {{order_id}} ORDER BY requested_at DESC.
+
+7. refund_check_order_status
+   SELECT order_number, product_name, status, ordered_at, delivered_at, shipping_method
+   FROM orders WHERE upper(order_number) = {{order_number}}.
+
+8. refund_get_summary
+   SELECT COUNT(*) as total_requests,
+   COUNT(*) FILTER (WHERE decision = 'approved') as approved_count,
+   COUNT(*) FILTER (WHERE decision = 'denied') as denied_count,
+   COUNT(*) FILTER (WHERE decision = 'pending' OR decision IS NULL) as pending_count,
+   COALESCE(SUM(amount_approved) FILTER (WHERE decision = 'approved'), 0) as total_refunded
+   FROM refund_requests WHERE customer_id = {{customer_id}}.
+
+SAMPLE PARAMS (for validation — these will be substituted at runtime):
+- customer_email = 'alice.johnson@shopmail.com'
+- customer_id = 1
+- order_number = 'ORD-2026-10001'
+- order_id = 1
 
 RULES:
-1. Use ONLY tables and columns that exist in the schema above. Do not invent column or table names.
-2. call_end_utc: TIMESTAMP — use directly in DATE_TRUNC, BETWEEN, comparisons. No CAST needed. This is the column to use for any date/time filtering. call_start_utc is TIME (time-of-day only) — never use it for date operations.
-3. misdirected_call, escalation_detected: BOOLEAN — use = TRUE or = FALSE, never compare as strings.
-4. All numeric columns (call_duration_s, silence_percent, etc.): NUMERIC — no CAST needed for arithmetic.
-5. department: always use TRIM(department) in GROUP BY and WHERE.
-6. Use ROUND() for percentages and decimals. Use NULLIF() for division safety.
-7. Do NOT add LIMIT unless the section description explicitly says "top N" or "ranked".
-8. For percentage share calculations: use ROUND(100.0 * COUNT(*) / NULLIF(SUM(COUNT(*)) OVER(), 0), 2) or equivalent window function.
-9. Return ONLY the raw SQL query. No explanation, no markdown code fences, no comments.
-
-DATE FILTER PLACEHOLDERS (mandatory — every SELECT that scans the primary table must include both):
-- Every WHERE clause on the primary call-records table MUST start with `WHERE 1=1 {{date_from_clause}} {{date_to_clause}}`.
-- If the section description does not require any other WHERE conditions, still write `WHERE 1=1 {{date_from_clause}} {{date_to_clause}}`.
-- If the section description requires additional WHERE conditions, append them after the placeholders with explicit AND, e.g. `WHERE 1=1 {{date_from_clause}} {{date_to_clause}} AND escalation_detected = TRUE`.
-- For UNION ALL queries, every UNION branch's WHERE clause MUST include the same `WHERE 1=1 {{date_from_clause}} {{date_to_clause}}` pattern.
-- Write the placeholders LITERALLY using double curly braces in your output: `{{date_from_clause}}` and `{{date_to_clause}}`. Do NOT substitute values, do NOT remove them, do NOT rename them. They will be filled in at request time by the application.
-- Never include a hardcoded date literal or call_end_utc condition outside these placeholders. Date filtering is injected at runtime ONLY through these two placeholders.
+1. Use ONLY tables and columns from the schema. No invented names.
+2. Write placeholders LITERALLY as {{customer_email}}, {{customer_id}}, {{order_number}}, {{order_id}}.
+3. id and customer_id are INTEGER — no quotes around numeric placeholders.
+4. {{customer_email}} includes quotes at runtime: lower(email) = lower({{customer_email}}).
+5. {{order_number}} includes quotes at runtime: upper(order_number) = {{order_number}}.
+6. Boolean columns: use = TRUE or = FALSE.
+7. No date filter placeholders.
+8. Each query ends with semicolon.
 
 {previous_attempt_block}
-SQL:
+
+Return ONLY a JSON object — section name as key, SQL as value:
+{{"refund_lookup_customer_by_email": "SELECT ...", "refund_lookup_customer_by_id": "SELECT ...", ...}}
+
+No markdown, no explanation. ONLY the JSON.
 """
 
 
-KPI_DISCOVERY_PROMPT = """
-You are a call center analytics expert. Based on the database schema and sample data below,
-propose up to 5 additional KPI analyses that would be valuable for an executive report.
-
-These 10 sections are already covered — do NOT propose them:
-1. Call volume (total calls, avg duration, total hours)
-2. Call reason / intent distribution
-3. Sentiment analysis (overall + delta)
-4. Channel mix (inbound vs outbound)
-5. Resolution status and call disposition
-6. Agent performance (talk ratio, filler words, response time, uncertainty)
-7. Escalation and misdirected call rates
-8. Empathy quality label distribution
-9. Silence and hold metrics (silence percentage, hold counts, percentiles)
-10. Talk dynamics (agent/customer talk ratios, interruptions, response times)
-
-DATABASE SCHEMA:
-{schema}
-
-BUSINESS CONTEXT:
-{business_guidelines}
-
-SAMPLE DATA:
-{sample_data}
-
-For each proposed KPI provide:
-- A short snake_case key (e.g. "proactive_by_department")
-- A plain English description written as a data request a business analyst would make — NOT SQL, NOT code fragments. Use natural language like "Return the total call count and average proactive behavior score per department, ordered by average score descending."
-
-Return ONLY a JSON object like:
-{{
-  "proactive_by_department": "Return the total call count and average proactive behavior score per department, ordered by average proactive score descending",
-  "resolution_by_supervisor": "Return the total call count and resolution rate percentage per supervisor, for supervisors with at least 5 calls, ordered by resolution rate descending"
-}}
-
-Rules:
-- Only propose KPIs using columns that exist in the schema above
-- Maximum 5 KPIs
-- Each description must be plain English — no SQL syntax, no function names like COUNT() or AVG(), no column aliases, no semicolons
-- Descriptions must be specific: name the exact measure, the grouping dimension, and the sort order
-- Return ONLY the JSON object, no explanation
-"""
+TOOL_SQL_SAMPLE_PARAMS: Dict[str, str] = {
+    "customer_email": "'alice.johnson@shopmail.com'",
+    "customer_id": "1",
+    "order_number": "'ORD-2026-10001'",
+    "order_id": "1",
+}
 
 
 SCHEMA_DESCRIPTION_PROMPT = """
@@ -205,15 +220,16 @@ BUSINESS CONTEXT:
 REQUIREMENTS:
 1. Generate exactly 10 examples.
 2. Use ONLY tables and columns from the provided schema. Use exact names and casing.
-3. Cover a variety of query types: simple counts, averages, GROUP BY, DATE_TRUNC, WHERE filters, percentage calculations, and HAVING clauses.
+3. Cover a variety of query types: return rates, averages, GROUP BY, DATE_TRUNC on order_date, WHERE filters, percentage calculations, and HAVING clauses.
 4. Each SQL must be a single SELECT statement ending with a semicolon.
 5. Use ROUND() for all decimal outputs.
 6. Use NULLIF() for safe division.
-7. Use TRIM(department) whenever grouping or filtering by department.
-8. For boolean columns (misdirected_call, escalation_detected): use = TRUE or = FALSE.
-9. For timestamp columns: use DATE_TRUNC or direct comparison, no CAST needed.
-10. For numeric columns: use directly in AVG/SUM/arithmetic, no CAST needed.
-11. Do NOT generate queries that reference columns or tables not in the schema.
+7. For boolean columns (is_flagged, is_digital): use = TRUE or = FALSE. Never compare as string.
+8. For DATE columns (order_date, delivered_date): use DATE_TRUNC or direct comparison. No CAST needed.
+9. For NUMERIC columns (product_price, order_value, return_cost, profit_loss): use directly in AVG/SUM/arithmetic. No CAST needed.
+10. return_status exact values: 'Returned' or 'Not Returned'. Use = with exact case.
+11. When filtering return reasons, always exclude WHERE return_reason = 'No Return'.
+12. Do NOT generate queries that reference columns or tables not in the schema.
 
 OUTPUT FORMAT — use EXACTLY this structure for each example:
 
@@ -261,8 +277,8 @@ RULES:
 5. Apply date/time filters only when the user mentions a time period — explicitly (e.g. "last 30 days", "Q1", specific dates) or via vague-but-inferable phrasing (e.g. "recently", "lately", "this week"). When no time clue is present, query ALL data with no date constraints.
 6. Use ROUND() for decimal outputs. Use NULLIF(denominator, 0) for safe division.
 7. Use exact column names from the schema (case-sensitive).
-8. Use TRIM(department) when filtering or grouping by department.
-9. Boolean columns: use = TRUE or = FALSE, not string comparison.
+8. Boolean columns (is_flagged, is_digital): use = TRUE or = FALSE, not string comparison.
+9. return_status exact values: 'Returned' or 'Not Returned'. return_reason = 'No Return' means not returned — exclude from return reason analysis.
 {dialect_notes}
 10. ALWAYS produce aggregated/grouped results — never SELECT * or raw row dumps. Every query MUST use GROUP BY, aggregate functions, or both.
 11. Include LIMIT {max_results} unless the user specifies a different limit or the query is a simple aggregation.
@@ -352,7 +368,7 @@ def get_type_casting_rules():
         return """
 Check the schema column types before writing SQL:
 - If a column is NUMERIC: use directly in AVG(), SUM(), arithmetic. No CAST needed.
-- If a column is TEXT but stores numeric data (e.g., audio_duration, silence_time): use CAST(column_name AS NUMERIC) before arithmetic.
+- If a column is TEXT but stores numeric data: use CAST(column_name AS NUMERIC) before arithmetic.
 - If a column is TIMESTAMP: use directly in DATE_TRUNC, BETWEEN, comparisons. No CAST needed.
 - If a column is BOOLEAN: use = TRUE or = FALSE. Never compare as string.
 - If a column is JSONB: use ->> for text extraction, ::numeric for numeric extraction, jsonb_array_elements() for arrays.
@@ -364,8 +380,8 @@ def get_dialect_notes():
     if is_postgres_dialect():
         return """
 POSTGRESQL DIALECT:
-- Date truncation: DATE_TRUNC('week', call_end_utc) — no CAST needed for TIMESTAMP columns
-- Date formatting: TO_CHAR(call_end_utc, 'YYYY-MM-DD')
+- Date truncation: DATE_TRUNC('month', order_date) — order_date is DATE, no CAST needed
+- Date formatting: TO_CHAR(order_date, 'YYYY-MM-DD')
 - Type casting: CAST(col AS NUMERIC) or col::NUMERIC
 - String concatenation: col1 || ' ' || col2
 - Case-insensitive matching: Use ILIKE (e.g., col ILIKE '%value%'). The = operator is case-sensitive.
@@ -519,15 +535,16 @@ RULES:
 4. Apply date/time filters only when the user mentions a time period — explicitly (e.g. "last 30 days", "Q1", specific dates) or via vague-but-inferable phrasing (e.g. "recently", "lately", "this week"). When no time clue is present, query ALL data with no date constraints.
 5. Use ROUND() for decimals. Use NULLIF(denominator, 0) for safe division.
 6. Use exact column names (case-sensitive).
-7. Use TRIM(department) when filtering/grouping by department.
-8. Boolean columns (misdirected_call, escalation_detected): use = TRUE or = FALSE.
+6b. return_status exact values: 'Returned' or 'Not Returned'. is_flagged and is_digital are BOOLEAN — use = TRUE or = FALSE.
+7. order_date and delivered_date are DATE columns — use DATE_TRUNC or direct comparison. No CAST needed.
+8. is_flagged, is_digital are BOOLEAN — use = TRUE or = FALSE.
 {dialect_notes}
 
 CONSTRAINTS:
 - Use standard SQL compatible with {{database_type}}
 - ALWAYS produce aggregated/grouped results — never SELECT * or raw row dumps
 - Every query MUST use GROUP BY, aggregate functions (COUNT, AVG, SUM, MIN, MAX), or both
-- If a question implies listing individual records, aggregate by the most relevant dimension (per agent, per department, per week)
+- If a question implies listing individual records, aggregate by the most relevant dimension (per category, per tier, per month)
 - Include LIMIT {{max_results}} unless user specifies otherwise or query is a simple aggregation
 - Only use: {{allowed_operations}}
 - Never use: {{forbidden_operations}}

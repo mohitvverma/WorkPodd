@@ -98,6 +98,9 @@ interface ChatState {
 
   setMessageFeedback: (messageId: string, feedback: 'positive' | 'negative' | undefined) => void;
 
+  voiceEnabled: boolean;
+  toggleVoice: () => void;
+
   toggleSidebar: () => void;
   setSidebarOpen: (open: boolean) => void;
   toggleDarkMode: () => void;
@@ -127,6 +130,7 @@ export const useChatStore = create<ChatState>()(
       isSidebarOpen: true,
       isDarkMode: false,
       isConnected: false,
+      voiceEnabled: false,
 
       setUser: (user) => set({ user, isAuthenticated: true }),
 
@@ -548,6 +552,7 @@ export const useChatStore = create<ChatState>()(
       })),
 
       setConnected: (connected) => set({ isConnected: connected }),
+      toggleVoice: () => set((state) => ({ voiceEnabled: !state.voiceEnabled })),
       toggleSidebar: () => set((state) => ({ isSidebarOpen: !state.isSidebarOpen })),
       setSidebarOpen: (open) => set({ isSidebarOpen: open }),
       toggleDarkMode: () => set((state) => {

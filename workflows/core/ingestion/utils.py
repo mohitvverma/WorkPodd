@@ -1,5 +1,6 @@
 import asyncio
 import os
+import ssl
 from tempfile import NamedTemporaryFile
 from typing import Any, Dict, List
 from urllib.parse import urlparse
@@ -10,7 +11,8 @@ from loguru import logger
 from workflows.core.vector_db.date_filter_utils import get_current_timestamp_ms
 from workflows.core.models import ProcessStatusEnum
 from workflows.core.settings import config_settings
-from workflows.core.loader.file_loader import file_loader
+from workflows.core.loader.file_loader import FileLoader
+from workflows.core.loader.utils import split_text
 from workflows.core.vector_db.utils import push_to_vectordb
 from workflows.core.ingestion.models import IngestionRequestDto, IngestionResponseDto
 
@@ -102,22 +104,19 @@ async def process_single_request(request: IngestionRequestDto) -> IngestionRespo
     metadata_payload.setdefault("ingestion_datetime", get_current_timestamp_ms())
 
     try:
-        _chunks, summary_document = await file_loader(
-            pre_signed_url=local_path,
-            file_name=resolved_name,
-            file_type=request.file_type,
-            namespace=agent_namespace,
-            metadata=[metadata_payload],
+        loader = FileLoader(local_path, process_type=request.file_type)
+        raw_docs = await asyncio.to_thread(loader.load)
+
+        chunks = split_text(
+            raw_docs,
+            chunk_size=config_settings.CHUNK_SIZE,
+            chunk_overlap=config_settings.CHUNK_OVERLAP,
         )
 
-        if summary_document is None:
-            raise ValueError("Failed to generate summary document for ingestion")
+        for doc in chunks:
+            doc.metadata.update(metadata_payload)
 
-        print(summary_document)
-        summary_document.metadata.update(metadata_payload)
-        summary_document.metadata.setdefault("content_type", "summary")
-
-        documents = [summary_document]
+        documents = chunks
 
         ingestion_result = await push_to_vectordb(
             documents,
@@ -175,7 +174,9 @@ def prepare_presigned_entry(value: str) -> tuple[str, bool, str]:
 
 def download_http_file(url: str) -> str:
     suffix = suffix_from_url(url)
-    with urlopen(url) as response, NamedTemporaryFile(delete=False, suffix=suffix) as handle:
+    import certifi
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    with urlopen(url, context=ctx) as response, NamedTemporaryFile(delete=False, suffix=suffix) as handle:
         data = response.read()
         handle.write(data)
         return handle.name

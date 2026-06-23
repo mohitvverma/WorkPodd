@@ -17,9 +17,7 @@ try:
         logger.info(   f"Schema        │ {table_count} table(s) extracted: {', '.join(db_connector.table_names or [])}")
         logger.info(   f"Schema prompt │ {'✓ generated' if db_connector.schema_prompt else '✗ missing'}")
         logger.info(   f"Few-shot      │ {'✓ generated' if db_connector.few_shot_prompt else '✗ missing'}")
-        extra_kpis = db_mgr.get_extra_kpi_names()
-        logger.info(   f"Extra KPIs    │ {len(extra_kpis)} discovered: {', '.join(extra_kpis) if extra_kpis else 'none'}")
-
+        logger.info(   f"Refund SQL    │ {len(db_mgr.prebuilt_sql)} sections generated")
         logger.info(   f"Pipeline      │ {'READY — all tools fully operational' if db_mgr.is_ready() else 'PARTIAL — some tools may degrade'}")
     else:
         logger.error("DB connection failed — text_to_sql tool will not work")

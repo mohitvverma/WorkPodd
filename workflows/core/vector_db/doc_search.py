@@ -7,7 +7,6 @@ from langchain_core.documents import Document
 from workflows.core.settings import config_settings, VectorDBServiceType
 from workflows.core.vector_db.sanitization import sanitize_index_name, sanitize_namespace
 from workflows.core.vector_db.opensearch_utils.client import OpenSearchFactory
-from workflows.core.vector_db.weaviate_utils.weaviate_client import db_connection
 
 
 class DocumentSearchError(Exception):
@@ -44,27 +43,18 @@ async def get_related_docs_with_score(
         if filter_value:
             filters["file_name"] = filter_value
 
-        if config_settings.VECTOR_DATABASE_TO_USE == VectorDBServiceType.OPENSEARCH.value:
-            factory = OpenSearchFactory(index_name=sanitized_index_name)
-            documents = await factory.hybrid_search(
-                question,
-                sanitized_namespace,
-                total_docs_to_retrieve,
-                filters or None,
-                agent_id=agent_id,
-            )
-        elif config_settings.VECTOR_DATABASE_TO_USE == VectorDBServiceType.WEAVIATE.value:
-            manager = db_connection.manager
-            documents = await manager.hybrid_search(
-                question,
-                sanitized_index_name,
-                sanitized_namespace,
-                total_docs_to_retrieve,
-                filters or None,
-            )
-        else:
+        if config_settings.VECTOR_DATABASE_TO_USE != VectorDBServiceType.OPENSEARCH.value:
             logger.error(f"Unsupported database type: {config_settings.VECTOR_DATABASE_TO_USE}")
             return []
+
+        factory = OpenSearchFactory(index_name=sanitized_index_name)
+        documents = await factory.hybrid_search(
+            question,
+            sanitized_namespace,
+            total_docs_to_retrieve,
+            filters or None,
+            agent_id=agent_id,
+        )
 
         if not documents:
             logger.debug("Search returned no documents")
@@ -109,5 +99,4 @@ async def get_related_docs_without_context(
 
 async def cleanup_factories() -> None:
     await OpenSearchFactory.cleanup()
-    db_connection.cleanup()
     logger.debug("All vector database factories cleaned up")

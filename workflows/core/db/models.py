@@ -123,10 +123,3 @@ class RefundRequest(RefundBase):
     )
 
 
-class RefundPolicy(RefundBase):
-    __tablename__ = "refund_policy"
-
-    id = Column(Integer, primary_key=True)
-    rule_key = Column(String(80), nullable=False, unique=True)
-    rule_text = Column(Text, nullable=False)
-    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)

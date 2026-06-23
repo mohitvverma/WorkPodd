@@ -1,43 +1,46 @@
-import sys
 import asyncio
-import threading
+from contextlib import asynccontextmanager
+import os
+from pathlib import Path
 import shutil
+import socket
 import subprocess
+import sys
+import threading
+import warnings
+
+import uvicorn
+import webbrowser
+from fastapi import FastAPI
+from fastapi import HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from loguru import logger
+
+from workflows.auth.db import close_auth_db, init_auth_db
+from workflows.auth.routes import router as auth_router
+from workflows.core import db_connector
+from workflows.core.db.client import initialize_pools
+from workflows.core.db.rds_startup import ensure_rds_instance_available
+from workflows.core.ingestion.routes import router as ingestion_router
+from workflows.core.settings import config_settings
+from workflows.graphs import create_graph
+from workflows.routes import router as workflows_router
+
 
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
-import os
-import socket
-import warnings
-
-from pathlib import Path
-from contextlib import asynccontextmanager
-
-import uvicorn
-import webbrowser
-from loguru import logger
-from fastapi import FastAPI
-
 logger.remove()
 logger.add(sys.stderr, diagnose=False, backtrace=True, level="INFO")
-
-from fastapi import HTTPException
-
-from workflows.core import db_connector
-from workflows.core.db.client import initialize_pools
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
 
 warnings.filterwarnings("ignore", category=ResourceWarning)
 sys.path.insert(0, str(Path(__file__).parent))
 
-from workflows.core.settings import config_settings
-from workflows.graphs import create_graph
-from workflows.routes import router as workflows_router
-from workflows.auth.routes import router as auth_router
-from workflows.auth.db import init_auth_db, close_auth_db
-from workflows.core.db.rds_startup import ensure_rds_instance_available
+# RDS check at module level — runs before any DB connection is attempted
+if not ensure_rds_instance_available():
+    logger.error("RDS instance unavailable — cannot start")
+    sys.exit(1)
 
 
 def _is_docker() -> bool:
@@ -45,15 +48,14 @@ def _is_docker() -> bool:
 
 
 def _build_react_app() -> None:
-    """Build the React app and copy the output to ai_module/webapp-build/.
+    """Build the React app (outputs directly to webapp-build/ via vite config).
     Only runs when not inside Docker (Docker images are pre-built)."""
     if _is_docker():
         return
 
     root = Path(__file__).parent
     react_dir = root / "webapp-react"
-    build_output = react_dir / "dist"
-    target_dir = root / "ai_module" / "webapp-build"
+    target_dir = root / "webapp-build"
 
     if not react_dir.exists():
         logger.warning(f"React source not found at {react_dir}, skipping build")
@@ -70,10 +72,7 @@ def _build_react_app() -> None:
         logger.error(f"React build failed:\n{result.stderr}")
         return
 
-    if target_dir.exists():
-        shutil.rmtree(target_dir)
-    shutil.copytree(str(build_output), str(target_dir))
-    logger.info(f"React build copied to {target_dir}")
+    logger.info(f"React build output at {target_dir}")
 
 
 def find_available_port(start_port: int, max_attempts: int = 100) -> int:
@@ -87,63 +86,9 @@ def find_available_port(start_port: int, max_attempts: int = 100) -> int:
     raise RuntimeError(f"No available port found in range {start_port}-{start_port + max_attempts}")
 
 
-def _seed_refund_db_sync() -> None:
-    """Synchronous: create refund tables and seed demo data if empty. Called via run_in_executor."""
-    from urllib.parse import quote as _quote
-    from sqlalchemy import create_engine, text as _text
-    from workflows.core.db.models import RefundBase
-
-    host = os.environ.get("POSTGRES_HOST", "")
-    pg_port = os.environ.get("POSTGRES_PORT", "5432")
-    user = _quote(os.environ.get("POSTGRES_USER", ""), safe="")
-    password = _quote(os.environ.get("POSTGRES_PASSWORD", ""), safe="")
-    db = os.environ.get("POSTGRES_DATABASE", "test")
-    sslmode = os.environ.get("POSTGRES_SSLMODE", "require")
-
-    if not host or not user:
-        logger.warning("POSTGRES_HOST or POSTGRES_USER not set — skipping refund DB seed")
-        return
-
-    try:
-        engine = create_engine(
-            f"postgresql+psycopg://{user}:{password}@{host}:{pg_port}/{db}",
-            connect_args={"sslmode": sslmode},
-        )
-        RefundBase.metadata.create_all(engine)
-
-        with engine.connect() as conn:
-            count = conn.execute(_text("SELECT COUNT(*) FROM customers")).scalar()
-
-        if count == 0:
-            logger.info("Seeding refund demo data...")
-            from workflows.core.db.seed_refund import seed
-            seed(engine)
-            logger.success("Refund demo data seeded")
-        else:
-            logger.info(f"Refund demo data already present ({count} customers)")
-
-        engine.dispose()
-    except Exception as e:
-        logger.warning(f"Refund DB seed non-fatal error: {e}")
-
-
-async def _seed_refund_db_if_empty() -> None:
-    loop = asyncio.get_event_loop()
-    await loop.run_in_executor(None, _seed_refund_db_sync)
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting ShopAssist AI Application")
-
-    # Ensure RDS instance is running before any DB connection
-    logger.info("Checking RDS instance availability...")
-    if not ensure_rds_instance_available():
-        logger.error("RDS instance unavailable — aborting startup")
-        raise RuntimeError("Cannot start: RDS instance is not available")
-
-    # Create refund tables and seed demo data
-    await _seed_refund_db_if_empty()
 
     if not db_connector or not db_connector.status:
         logger.error("Database connector not initialized or connection failed")
@@ -209,18 +154,78 @@ async def lifespan(app: FastAPI):
 
 _build_react_app()
 
-app = FastAPI(title="Text-to-SQL Agent", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="ShopAssist AI", version="1.0.0", lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(workflows_router)
-app.include_router(workflows_router, prefix="/polaris/chat")
+app.include_router(ingestion_router)
 
-webapp_build_dir = Path(__file__).parent / "ai_module" / "webapp-build"
+
+@app.post("/tts")
+async def text_to_speech(request: dict):
+    """Stream edge-tts audio for the given text. Returns MP3 audio stream."""
+    import edge_tts
+    from fastapi.responses import StreamingResponse
+
+    text = request.get("text", "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="No text provided")
+    if len(text) > 5000:
+        text = text[:5000]
+
+    voice = config_settings.TTS_VOICE
+
+    async def generate():
+        communicate = edge_tts.Communicate(text, voice)
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                yield chunk["data"]
+
+    return StreamingResponse(generate(), media_type="audio/mpeg")
+
+
+@app.post("/presigned-url")
+async def generate_presigned_upload_url(filename: str):
+    """Generate pre-signed S3 URLs for direct browser upload + ingest pipeline download."""
+    import boto3
+
+    if not filename or not filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+
+    bucket = config_settings.POLICY_S3_BUCKET
+    prefix = config_settings.POLICY_S3_PREFIX
+    s3_key = f"{prefix}{filename}"
+
+    try:
+        s3 = boto3.client("s3", region_name="us-east-1")
+        upload_url = s3.generate_presigned_url(
+            "put_object",
+            Params={"Bucket": bucket, "Key": s3_key, "ContentType": "application/pdf"},
+            ExpiresIn=300,
+        )
+        download_url = s3.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": bucket, "Key": s3_key},
+            ExpiresIn=600,
+        )
+        return {
+            "upload_url": upload_url,
+            "download_url": download_url,
+            "s3_key": s3_key,
+            "filename": filename,
+        }
+    except Exception as e:
+        logger.error(f"[PRESIGN] URL generation failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to generate upload URL: {str(e)}")
+
+# Prefer the ShopAssist build at webapp-build/ (root), fall back to ai_module/webapp-build/
+_root_build = Path(__file__).parent / "webapp-build"
+_legacy_build = Path(__file__).parent / "ai_module" / "webapp-build"
+webapp_build_dir = _root_build if _root_build.exists() else _legacy_build
 webapp_dir = Path(__file__).parent / "webapp"
 
 if webapp_build_dir.exists():
     logger.info(f"Serving React app from {webapp_build_dir}")
     app.mount("/assets", StaticFiles(directory=str(webapp_build_dir / "assets")), name="assets")
-    app.mount("/polaris/chat/assets", StaticFiles(directory=str(webapp_build_dir / "assets")), name="polaris_assets")
 
     @app.get("/")
     async def root():
@@ -233,7 +238,7 @@ if webapp_build_dir.exists():
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
         # Never intercept API or WebSocket paths
-        if full_path.startswith(("workflows/", "auth/")):
+        if full_path.startswith(("workflows/", "auth/", "ingestion/", "presigned-url")):
             raise HTTPException(status_code=404)
         file_path = webapp_build_dir / full_path
         if file_path.exists() and file_path.is_file():

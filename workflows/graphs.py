@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 from loguru import logger
 from typing import Literal
@@ -240,8 +241,6 @@ def truncate_for_context_limit(messages: list) -> list:
 
 
 async def filter_messages_async(messages):
-    import json
-
     def validate_and_clean_tool_calls(msg: AIMessage) -> AIMessage:
         if not isinstance(msg, AIMessage) or not getattr(msg, 'tool_calls', None):
             return msg

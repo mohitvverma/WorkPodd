@@ -1,12 +1,14 @@
 import React, { useState, useRef, useEffect, memo, useMemo } from 'react';
-import { Send, Square } from 'lucide-react';
+import { Send, Square, Volume2, VolumeX } from 'lucide-react';
 import { useChatStore } from '../store/chatStore';
 import { websocketService } from '../services/websocket';
+import { streamingTts } from '../services/streamingTts';
 import { ChatRequest } from '../types/websocket.types';
 
 export const ChatInput: React.FC = memo(() => {
   const [input, setInput] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const prevStreamingRef = useRef(false);
   const isStreaming = useChatStore((s) => s.isStreaming);
   const isConnected = useChatStore((s) => s.isConnected);
   const currentConversationId = useChatStore((s) => s.currentConversationId);
@@ -14,6 +16,8 @@ export const ChatInput: React.FC = memo(() => {
   const addUserMessage = useChatStore((s) => s.addUserMessage);
   const createConversation = useChatStore((s) => s.createConversation);
   const isAuthenticated = useChatStore((s) => s.isAuthenticated);
+  const voiceEnabled = useChatStore((s) => s.voiceEnabled);
+  const toggleVoice = useChatStore((s) => s.toggleVoice);
 
   const currentConversation = useMemo(
     () => conversations.find((c) => c.id === currentConversationId),
@@ -26,6 +30,27 @@ export const ChatInput: React.FC = memo(() => {
       textareaRef.current.style.height = `${textareaRef.current.scrollHeight}px`;
     }
   }, [input]);
+
+  useEffect(() => {
+    const wasStreaming = prevStreamingRef.current;
+    prevStreamingRef.current = isStreaming;
+
+    if (!wasStreaming && isStreaming && voiceEnabled) {
+      streamingTts.start();
+    }
+
+    if (wasStreaming && !isStreaming && !voiceEnabled) {
+      streamingTts.stop();
+    }
+  }, [isStreaming, voiceEnabled]);
+
+  useEffect(() => {
+    if (!voiceEnabled) {
+      streamingTts.stop();
+    } else if (isStreaming) {
+      streamingTts.start();
+    }
+  }, [voiceEnabled]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -70,6 +95,19 @@ export const ChatInput: React.FC = memo(() => {
     <div className="border-t border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-4">
       <form onSubmit={handleSubmit} className="max-w-4xl mx-auto">
         <div className="flex items-end gap-3 bg-gray-50 dark:bg-gray-700 rounded-2xl border border-gray-300 dark:border-gray-600 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-200 dark:focus-within:ring-blue-800 transition-all">
+          <button
+            type="button"
+            onClick={toggleVoice}
+            aria-label={voiceEnabled ? 'Disable voice' : 'Enable voice'}
+            title={voiceEnabled ? 'Voice on — click to mute' : 'Voice off — click to enable'}
+            className={`m-2 p-2.5 rounded-xl transition-colors ${
+              voiceEnabled
+                ? 'bg-purple-100 text-purple-600 dark:bg-purple-900/30 dark:text-purple-400'
+                : 'text-gray-400 hover:text-gray-600 dark:hover:text-gray-300'
+            }`}
+          >
+            {voiceEnabled ? <Volume2 className="w-5 h-5" /> : <VolumeX className="w-5 h-5" />}
+          </button>
           <textarea
             ref={textareaRef}
             value={input}

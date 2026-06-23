@@ -3,7 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { User, Clock, ThumbsUp, ThumbsDown, Copy, Check } from 'lucide-react';
 import { Message, ToolExecution, UsageStats } from '../types/websocket.types';
-import etechLogo from '../assets/etech-logo.png';
+// logo removed
 import { ToolExecutionCard } from './ToolExecutionCard';
 import { ThinkingDots } from './ThinkingDots';
 import { useChatStore } from '../store/chatStore';
@@ -140,8 +140,10 @@ export const ChatMessage: React.FC<ChatMessageProps> = memo(({ message, isStream
   return (
     <div className={`flex gap-4 ${isUser ? 'justify-end' : 'justify-start'} mb-6 animate-fadeIn`}>
       {!isUser && (
-        <div className="flex-shrink-0 w-8 h-8 rounded-full bg-white border border-gray-200 flex items-center justify-center p-1">
-          <img src={etechLogo} alt="Etech" className="w-full h-full object-contain" />
+        <div className="flex-shrink-0 w-8 h-8 rounded-full bg-gradient-to-br from-blue-600 to-purple-600 flex items-center justify-center">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-4 h-4">
+            <path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/>
+          </svg>
         </div>
       )}
 

@@ -26,9 +26,10 @@ tools_name = {
     "lookup_order":         "Order Lookup",
     "get_customer_orders":  "Order History",
     "check_refund_history": "Refund History Check",
-    "get_refund_policy":    "Policy Check",
+    "search_knowledge_base": "Policy Search",
     "approve_refund":       "Refund Approved",
     "deny_refund":          "Refund Denied",
+    "text_to_sql":          "Returns Analytics",
 }
 
 
@@ -37,9 +38,10 @@ tool_output = {
     "lookup_order":         "Retrieving order details and delivery information",
     "get_customer_orders":  "Loading order history for this customer",
     "check_refund_history": "Checking for prior refund requests on this order",
-    "get_refund_policy":    "Loading refund policy rules",
+    "search_knowledge_base": "Searching knowledge base for policy rules",
     "approve_refund":       "Recording approved refund decision",
     "deny_refund":          "Recording denied refund decision",
+    "text_to_sql":          "Querying ecommerce returns data for analytics",
 }
 
 

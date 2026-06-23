@@ -6,8 +6,11 @@ from uuid import uuid4
 
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
+import boto3
 from loguru import logger
 from opensearchpy import OpenSearch, AsyncOpenSearch, helpers, exceptions as opensearch_exceptions
+from opensearchpy import RequestsHttpConnection
+from requests_aws4auth import AWS4Auth
 
 from langchain_core.documents import Document
 
@@ -38,21 +41,45 @@ class OpenSearchFactory:
         self.lexical_weight = config_settings.OPENSEARCH_LEXICAL_WEIGHT
         self.search_multiplier = config_settings.OPENSEARCH_SEARCH_MULTIPLIER
 
+    def _get_aws_auth(self) -> AWS4Auth:
+        region = config_settings.AWS_REGION_NAME
+        service = "aoss" if ".aoss." in self.host else "es"
+        credentials = boto3.Session().get_credentials().get_frozen_credentials()
+        return AWS4Auth(
+            credentials.access_key,
+            credentials.secret_key,
+            region,
+            service,
+            session_token=credentials.token,
+        )
+
     def get_client(self) -> OpenSearch:
         if OpenSearchFactory.client_instance is not None:
             return OpenSearchFactory.client_instance
 
-        auth = (self.username, self.password) if self.username else None
-        OpenSearchFactory.client_instance = OpenSearch(
-            hosts=[{"host": self.host, "port": self.port}],
-            http_auth=auth,
-            use_ssl=self.use_ssl,
-            verify_certs=self.verify_certs,
-            ssl_show_warn=False,
-            timeout=self.timeout,
-            max_retries=self.max_retries,
-            retry_on_timeout=self.retry_on_timeout,
-        )
+        if config_settings.OPENSEARCH_AUTH_METHOD == "aws_sigv4":
+            OpenSearchFactory.client_instance = OpenSearch(
+                hosts=[{"host": self.host, "port": self.port}],
+                http_auth=self._get_aws_auth(),
+                use_ssl=True,
+                verify_certs=True,
+                connection_class=RequestsHttpConnection,
+                timeout=self.timeout,
+                max_retries=self.max_retries,
+                retry_on_timeout=self.retry_on_timeout,
+            )
+        else:
+            auth = (self.username, self.password) if self.username else None
+            OpenSearchFactory.client_instance = OpenSearch(
+                hosts=[{"host": self.host, "port": self.port}],
+                http_auth=auth,
+                use_ssl=self.use_ssl,
+                verify_certs=self.verify_certs,
+                ssl_show_warn=False,
+                timeout=self.timeout,
+                max_retries=self.max_retries,
+                retry_on_timeout=self.retry_on_timeout,
+            )
         logger.debug("OpenSearch client singleton created")
         return OpenSearchFactory.client_instance
 
@@ -60,17 +87,29 @@ class OpenSearchFactory:
         if OpenSearchFactory.async_client_instance is not None:
             return OpenSearchFactory.async_client_instance
 
-        auth = (self.username, self.password) if self.username else None
-        OpenSearchFactory.async_client_instance = AsyncOpenSearch(
-            hosts=[{"host": self.host, "port": self.port}],
-            http_auth=auth,
-            use_ssl=self.use_ssl,
-            verify_certs=self.verify_certs,
-            ssl_show_warn=False,
-            timeout=self.timeout,
-            max_retries=self.max_retries,
-            retry_on_timeout=self.retry_on_timeout,
-        )
+        if config_settings.OPENSEARCH_AUTH_METHOD == "aws_sigv4":
+            OpenSearchFactory.async_client_instance = AsyncOpenSearch(
+                hosts=[{"host": self.host, "port": self.port}],
+                http_auth=self._get_aws_auth(),
+                use_ssl=True,
+                verify_certs=True,
+                connection_class=RequestsHttpConnection,
+                timeout=self.timeout,
+                max_retries=self.max_retries,
+                retry_on_timeout=self.retry_on_timeout,
+            )
+        else:
+            auth = (self.username, self.password) if self.username else None
+            OpenSearchFactory.async_client_instance = AsyncOpenSearch(
+                hosts=[{"host": self.host, "port": self.port}],
+                http_auth=auth,
+                use_ssl=self.use_ssl,
+                verify_certs=self.verify_certs,
+                ssl_show_warn=False,
+                timeout=self.timeout,
+                max_retries=self.max_retries,
+                retry_on_timeout=self.retry_on_timeout,
+            )
         logger.debug("AsyncOpenSearch client singleton created")
         return OpenSearchFactory.async_client_instance
 
@@ -91,6 +130,9 @@ class OpenSearchFactory:
             logger.warning(f"Falling back to configured OpenSearch dimension: {exc}")
             return config_settings.OPENSEARCH_EMBED_DIMENSION
 
+    def _is_serverless(self) -> bool:
+        return ".aoss." in self.host
+
     def ensure_index(self) -> None:
         client = self.get_client()
         if client.indices.exists(index=self.index):
@@ -100,40 +142,60 @@ class OpenSearchFactory:
             logger.info(f"Index '{self.index}' does not exist. Creating new index.")
 
         dimension = self.resolve_vector_dimension()
-        body = {
-            "settings": {
-                "index": {
-                    "knn": True,
-                    "number_of_shards": config_settings.OPENSEARCH_NUMBER_OF_SHARDS,
-                    "number_of_replicas": config_settings.OPENSEARCH_NUMBER_OF_REPLICAS,
-                }
-            },
-            "mappings": {
-                "properties": {
-                    self.text_field: {"type": "text"},
-                    self.vector_field: {
-                        "type": "knn_vector",
-                        "dimension": dimension,
-                        "method": {
-                            "name": config_settings.OPENSEARCH_VECTOR_METHOD_NAME,
-                            "space_type": config_settings.OPENSEARCH_VECTOR_SPACE_TYPE,
-                            "engine": config_settings.OPENSEARCH_VECTOR_ENGINE,
+
+        if self._is_serverless():
+            body = {
+                "mappings": {
+                    "properties": {
+                        self.text_field: {"type": "text"},
+                        self.vector_field: {
+                            "type": "knn_vector",
+                            "dimension": dimension,
                         },
-                    },
-                    "metadata": {
-                        "type": "object",
-                        "enabled": True,
-                        "properties": {
-                            "ingestion_datetime": {"type": "date", "format": "epoch_millis"}
-                        }
-                    },
-                    "namespace": {"type": "keyword"},
-                    "file_name": {"type": "keyword"},
-                    "agent_id": {"type": "keyword"},
-                    "created_at": {"type": "date", "format": "epoch_millis"},
-                }
-            },
-        }
+                        "metadata": {"type": "object", "enabled": True},
+                        "namespace": {"type": "keyword"},
+                        "file_name": {"type": "keyword"},
+                        "agent_id": {"type": "keyword"},
+                        "created_at": {"type": "date", "format": "epoch_millis"},
+                    }
+                },
+            }
+        else:
+            body = {
+                "settings": {
+                    "index": {
+                        "knn": True,
+                        "number_of_shards": config_settings.OPENSEARCH_NUMBER_OF_SHARDS,
+                        "number_of_replicas": config_settings.OPENSEARCH_NUMBER_OF_REPLICAS,
+                    }
+                },
+                "mappings": {
+                    "properties": {
+                        self.text_field: {"type": "text"},
+                        self.vector_field: {
+                            "type": "knn_vector",
+                            "dimension": dimension,
+                            "method": {
+                                "name": config_settings.OPENSEARCH_VECTOR_METHOD_NAME,
+                                "space_type": config_settings.OPENSEARCH_VECTOR_SPACE_TYPE,
+                                "engine": config_settings.OPENSEARCH_VECTOR_ENGINE,
+                            },
+                        },
+                        "metadata": {
+                            "type": "object",
+                            "enabled": True,
+                            "properties": {
+                                "ingestion_datetime": {"type": "date", "format": "epoch_millis"}
+                            }
+                        },
+                        "namespace": {"type": "keyword"},
+                        "file_name": {"type": "keyword"},
+                        "agent_id": {"type": "keyword"},
+                        "created_at": {"type": "date", "format": "epoch_millis"},
+                    }
+                },
+            }
+
         try:
             client.indices.create(index=self.index, body=body)
             logger.info(f"Created OpenSearch index {self.index}")
@@ -180,21 +242,22 @@ class OpenSearchFactory:
                 "created_at": timestamp_ms,
             }
 
-            doc_id = metadata.get("document_id") or str(uuid4())
-
-            actions.append({
+            action = {
                 "_op_type": "index",
                 "_index": self.index,
-                "_id": doc_id,
                 "_source": source_doc,
-            })
+            }
+            if not self._is_serverless():
+                action["_id"] = metadata.get("document_id") or str(uuid4())
+
+            actions.append(action)
 
         if not actions:
             return {"vector_count": 0, "message": "No valid documents to ingest"}
 
         chunk_size = max(1, config_settings.OPENSEARCH_BULK_BATCH_SIZE)
         try:
-            helpers.bulk(client, actions, chunk_size=chunk_size, refresh=True)
+            helpers.bulk(client, actions, chunk_size=chunk_size, refresh=(not self._is_serverless()))
             logger.info(f"Ingested {len(actions)} documents into index {self.index}")
             return {"vector_count": len(actions), "index": self.index}
 
@@ -395,6 +458,10 @@ class OpenSearchFactory:
         return merged
 
     def delete_existing(self, client: OpenSearch, namespace: str, file_name: str) -> int:
+        if self._is_serverless():
+            logger.debug(f"AOSS: skipping delete_by_query for {file_name} (not supported)")
+            return 0
+
         query = {
             "query": {
                 "bool": {

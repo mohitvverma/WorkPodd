@@ -1,17 +1,9 @@
-"""
-RDS auto-start: checks whether the configured RDS instance is running before the
-service connects. Called from run.py before any workflows imports trigger db init.
-Reads configuration directly from environment to avoid circular import.
-"""
-
 import os
 import time
 import boto3
 from botocore.exceptions import ClientError
 from dotenv import load_dotenv
 from loguru import logger
-
-load_dotenv()
 
 
 def ensure_rds_instance_available() -> bool:

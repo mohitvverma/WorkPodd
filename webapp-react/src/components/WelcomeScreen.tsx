@@ -3,7 +3,7 @@ import { motion } from 'framer-motion';
 import { ShoppingBag, RefreshCw, AlertCircle, CheckCircle } from 'lucide-react';
 import { useChatStore } from '../store/chatStore';
 import { websocketService } from '../services/websocket';
-import etechLogo from '../assets/etech-logo.png';
+// logo removed
 
 const examplePrompts = [
   {
@@ -72,9 +72,11 @@ export const WelcomeScreen: React.FC = () => {
             initial={{ scale: 0.8, opacity: 0 }}
             animate={{ scale: 1, opacity: 1 }}
             transition={{ delay: 0.2 }}
-            className="inline-flex items-center justify-center w-24 h-24 bg-white rounded-2xl shadow-lg p-3"
+            className="inline-flex items-center justify-center w-24 h-24 bg-gradient-to-br from-blue-600 to-purple-600 rounded-2xl shadow-lg"
           >
-            <img src={etechLogo} alt="Etech" className="w-full h-full object-contain" />
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className="w-12 h-12">
+              <path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/>
+            </svg>
           </motion.div>
 
           <motion.div

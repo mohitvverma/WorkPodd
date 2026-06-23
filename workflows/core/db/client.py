@@ -15,7 +15,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy import create_engine, text, inspect
 from workflows.core.settings import config_settings, DatabaseType, StoreType, CheckpointType
-from .models import (
+from workflows.core.db.models import (
     QueryExecutionResult,
     DBConnectionOutputModel
 )
@@ -29,15 +29,15 @@ from langgraph.checkpoint.memory import MemorySaver
 
 from workflows.core.llm import get_chat_model, get_streaming_chat_model
 from .utils import validate_query_text, truncate_rows, QueryValidationError
-from .prompts import (
+from workflows.core.db.prompts import (
     get_schema_description_prompt,
     get_few_shot_examples_prompt,
     get_business_guidelines,
     get_few_shot_example_validation_prompt,
     get_few_shot_regeneration_prompt,
     get_text_to_sql_prompt,
-    SECTION_SQL_GENERATION_PROMPT,
-    KPI_DISCOVERY_PROMPT,
+    TOOL_SQL_GENERATION_PROMPT,
+    TOOL_SQL_SAMPLE_PARAMS,
 )
 
 
@@ -97,8 +97,6 @@ class DatabaseManager:
         self.schema_prompt: Optional[str] = None
         self.few_shot_prompt: Optional[str] = None
         self.prebuilt_sql: Dict[str, str] = {}
-        self.extra_kpi_names: list = []
-        self.extra_kpi_descriptions: Dict[str, str] = {}
 
         if config_settings.DATABASE_SERVICE_TYPE == DatabaseType.REDSHIFT.value:
             self.db_schema_name = config_settings.REDSHIFT_SCHEMA
@@ -153,7 +151,7 @@ class DatabaseManager:
             if self.few_shot_prompt:
                 await self.validate_few_shot_examples()
 
-            await self.build_prebuilt_sql()
+            await self.build_refund_sql()
 
         except Exception as e:
             logger.error(f"Failed to connect to {config_settings.DATABASE_SERVICE_TYPE}: {str(e)}")
@@ -842,293 +840,181 @@ class DatabaseManager:
                 message=f"Failed to execute query: {str(e)}"
             )
 
-    async def discover_extra_kpis(self):
-        if not self.connected or not self.schema:
-            raise RuntimeError("Cannot discover extra KPIs — DB not ready")
-
-        llm = get_chat_model("TEXT_TO_SQL_MODEL", temperature=0.0)
-        if not llm:
-            raise RuntimeError("LLM unavailable for KPI discovery")
-
-        schema_json = json.dumps(self.get_qualified_schema_for_prompts())
-        business_guidelines = get_business_guidelines()
-        primary_table = self.get_qualified_table(self.table_names[0]) if self.table_names else None
-        proposed_kpis: Dict[str, str] = {}
-
-        if not primary_table:
-            logger.warning("No tables available for KPI discovery sample queries")
-        else:
-            sample_queries = {
-                "distinct_departments": f"SELECT TRIM(department) AS department, COUNT(*) AS call_count FROM {primary_table} GROUP BY TRIM(department) ORDER BY call_count DESC LIMIT 20;",
-                "call_reason_samples": f"SELECT call_reason, COUNT(*) AS cnt FROM {primary_table} WHERE call_reason IS NOT NULL GROUP BY call_reason ORDER BY cnt DESC LIMIT 20;",
-                "numeric_stats": f"SELECT ROUND(AVG(call_duration_s)::numeric,1) AS avg_duration_s, ROUND(AVG(silence_percent)::numeric,1) AS avg_silence_pct, ROUND(AVG(overlap_interruption_count)::numeric,2) AS avg_interruptions, ROUND(AVG(hold_count_estimated)::numeric,2) AS avg_holds, ROUND(AVG(first_agent_response_s)::numeric,2) AS avg_first_response_s FROM {primary_table};",
-                "supervisor_breakdown": f"SELECT supervisor_name, COUNT(*) AS calls, ROUND(AVG(talk_ratio_agent_pct)::numeric,1) AS avg_agent_talk_pct FROM {primary_table} WHERE supervisor_name IS NOT NULL GROUP BY supervisor_name ORDER BY calls DESC LIMIT 10;",
-            }
-
-            sample_results = {}
-            for key, sql in sample_queries.items():
-                result = await asyncio.get_running_loop().run_in_executor(_get_db_thread_pool(), self.execute, sql)
-                sample_results[key] = result.rows[:20] if result.success and result.rows else []
-
-            discovery_prompt = KPI_DISCOVERY_PROMPT.format(
-                schema=schema_json,
-                business_guidelines=business_guidelines,
-                sample_data=json.dumps(sample_results, default=str, indent=2),
-            )
-            disc_response = await llm.ainvoke(discovery_prompt)
-            disc_content = getattr(disc_response, "content", "").strip()
-            if disc_content.startswith("```"):
-                disc_content = disc_content.split("```")[1]
-                if disc_content.startswith("json"):
-                    disc_content = disc_content[4:]
-                disc_content = disc_content.strip()
-
-            try:
-                proposed_kpis = json.loads(disc_content)
-            except json.JSONDecodeError as e:
-                logger.warning(f"Extra KPI discovery parse failed: {e}. Skipping extra KPIs.")
-
-        for kpi_name, kpi_desc in proposed_kpis.items():
-            if not isinstance(kpi_name, str) or not isinstance(kpi_desc, str):
-                continue
-            if kpi_name not in self.extra_kpi_descriptions:
-                self.extra_kpi_names.append(kpi_name)
-                self.extra_kpi_descriptions[kpi_name] = kpi_desc
-
-        logger.info(f"Extra KPIs discovered: {self.extra_kpi_names}")
-
-    def get_extra_kpi_names(self) -> list:
-        return list(self.extra_kpi_names)
-
-    def get_extra_kpi_description(self, kpi_name: str) -> str:
-        return self.extra_kpi_descriptions.get(kpi_name, "")
-
-    FIXED_SECTIONS: Dict[str, str] = {
-        "call_volume": "Single row with: COUNT(*) as total_calls, ROUND(AVG(call_duration_s)::numeric, 1) as avg_duration_s, ROUND(SUM(call_duration_s)::numeric / 3600, 1) as total_hours, MIN(call_end_utc::date) as earliest_call, MAX(call_end_utc::date) as latest_call.",
-        "intent_distribution": "Call count, percentage share, grand total of calls and total distinct call reasons, grouped by call_reason, ordered by count descending. Columns: call_reason, call_count, share_pct, total_calls, total_distinct_categories. Use ROUND(100.0 * COUNT(*) / NULLIF(SUM(COUNT(*)) OVER(), 0), 2) for share_pct. Use SUM(COUNT(*)) OVER() for total_calls. Use COUNT(*) OVER() for total_distinct_categories. Every row repeats the same total_calls and total_distinct_categories values.",
-        "sentiment_analysis": "Two result sets combined with UNION ALL using a metric_type discriminator column: (1) metric_type='overall': call count and share_pct grouped by sentiment_overall as label. (2) metric_type='delta': call count and share_pct grouped by sentiment_delta as label. Columns: metric_type, label, call_count, share_pct, total_calls, total_distinct_categories. Compute total_calls per metric_type using SUM(COUNT(*)) OVER (PARTITION BY metric_type) and total_distinct_categories per metric_type using COUNT(*) OVER (PARTITION BY metric_type). Each row repeats the totals for its own metric_type.",
-        "channel_mix": "Call count, percentage share, grand total of calls and total distinct channels, grouped by call_direction as channel, ordered by count descending. Columns: channel, call_count, share_pct, total_calls, total_distinct_categories. Use ROUND(100.0 * COUNT(*) / NULLIF(SUM(COUNT(*)) OVER(), 0), 2) for share_pct. Use SUM(COUNT(*)) OVER() for total_calls. Use COUNT(*) OVER() for total_distinct_categories. Every row repeats the same total_calls and total_distinct_categories values.",
-        "resolution_metrics": "Two result sets combined with UNION ALL using a metric_type discriminator column: (1) metric_type='resolution_status': call count and share_pct grouped by resolution_status as label. (2) metric_type='call_disposition': call count and share_pct grouped by call_disposition as label. Columns: metric_type, label, call_count, share_pct, total_calls, total_distinct_categories. Compute total_calls per metric_type using SUM(COUNT(*)) OVER (PARTITION BY metric_type) and total_distinct_categories per metric_type using COUNT(*) OVER (PARTITION BY metric_type). Each row repeats the totals for its own metric_type.",
-        "agent_performance": "Per agent_name: COUNT(*) as call_count, ROUND(AVG(talk_ratio_agent_pct)::numeric, 1) as avg_talk_ratio_pct, ROUND(AVG(filler_word_count)::numeric, 1) as avg_filler_words, ROUND(AVG(first_agent_response_s)::numeric, 2) as avg_first_response_s, ROUND(AVG(uncertainty_count)::numeric, 1) as avg_uncertainty, SUM(COUNT(*)) OVER() as total_calls, COUNT(*) OVER() as total_distinct_categories. Order by call_count descending. Every row repeats the same total_calls and total_distinct_categories values. Compute total_calls and total_distinct_categories using window functions over the GROUPED result so they reflect ALL distinct agents in scope. Do NOT include LIMIT in the SQL — return all agents.",
-        "escalation_metrics": "Single row with: COUNT(*) as total_calls, COUNT(*) FILTER (WHERE escalation_detected = TRUE) as escalated_count, COUNT(*) FILTER (WHERE misdirected_call = TRUE) as misdirected_count, COUNT(*) FILTER (WHERE escalation_detected = TRUE AND misdirected_call = FALSE) as escalated_only_count, COUNT(*) FILTER (WHERE misdirected_call = TRUE AND escalation_detected = FALSE) as misdirected_only_count, COUNT(*) FILTER (WHERE escalation_detected = TRUE AND misdirected_call = TRUE) as both_escalated_and_misdirected_count, COUNT(*) FILTER (WHERE escalation_detected = FALSE AND misdirected_call = FALSE) as neither_count, COUNT(*) FILTER (WHERE escalation_detected IS NULL OR misdirected_call IS NULL) as unclassified_count, ROUND(100.0 * COUNT(*) FILTER (WHERE escalation_detected = TRUE) / NULLIF(COUNT(*), 0), 2) as escalation_rate_pct, ROUND(100.0 * COUNT(*) FILTER (WHERE misdirected_call = TRUE) / NULLIF(COUNT(*), 0), 2) as misdirected_rate_pct. The five mutually-exclusive counts (escalated_only_count, misdirected_only_count, both_escalated_and_misdirected_count, neither_count, unclassified_count) MUST sum exactly to total_calls — they cover every row including those with NULL flag values.",
-        "empathy_quality": "Call count, percentage share, grand total of calls and total distinct empathy labels, grouped by empathy_quality_label, ordered by count descending. Columns: empathy_quality_label, call_count, share_pct, total_calls, total_distinct_categories. Use ROUND(100.0 * COUNT(*) / NULLIF(SUM(COUNT(*)) OVER(), 0), 2) for share_pct. Use SUM(COUNT(*)) OVER() for total_calls. Use COUNT(*) OVER() for total_distinct_categories. Every row repeats the same total_calls and total_distinct_categories values.",
-        "silence_hold_metrics": "Single row with: COUNT(*) as total_calls, ROUND(AVG(silence_percent * 100)::numeric, 2) as avg_silence_pct, ROUND(AVG(hold_count_estimated)::numeric, 2) as avg_holds_per_call, ROUND(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY silence_percent * 100)::numeric, 2) as median_silence_pct, ROUND(PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY silence_percent * 100)::numeric, 2) as p90_silence_pct.",
-        "talk_dynamics": "Single row with: COUNT(*) as total_calls, ROUND(AVG(talk_ratio_agent_pct)::numeric, 1) as avg_agent_talk_pct, ROUND(AVG(talk_ratio_customer_pct)::numeric, 1) as avg_customer_talk_pct, ROUND(AVG(overlap_interruption_count)::numeric, 2) as avg_interruptions, ROUND(AVG(first_agent_response_s)::numeric, 2) as avg_first_response_s, ROUND(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY first_agent_response_s)::numeric, 2) as median_first_response_s, ROUND(PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY first_agent_response_s)::numeric, 2) as p90_first_response_s.",
-    }
-
-    async def _generate_and_validate_sql(
-        self,
-        llm,
-        section_name: str,
-        section_description: str,
-        schema_json: str,
-        business_guidelines: str,
-        max_retries: int = 3,
-        allow_zero_rows: bool = False,
-    ) -> str:
-        previous_sql = ""
-        error_message = ""
-        sample_date_from = "1970-01-01"
-        sample_date_to = "2999-12-31"
-        for attempt in range(max_retries):
-            previous_attempt_block = ""
-            if previous_sql and error_message:
-                previous_attempt_block = (
-                    "PREVIOUS ATTEMPT FAILED:\n"
-                    f"SQL: {previous_sql}\n"
-                    f"ERROR: {error_message}\n"
-                    "Generate a corrected SQL query addressing the error above.\n"
-                )
-
-            gen_prompt = SECTION_SQL_GENERATION_PROMPT.format(
-                database_type=config_settings.DATABASE_SERVICE_TYPE,
-                schema=schema_json,
-                business_guidelines=business_guidelines,
-                section_name=section_name,
-                section_description=section_description,
-                previous_attempt_block=previous_attempt_block,
-            )
-            gen_response = await llm.ainvoke(gen_prompt)
-            raw_sql = getattr(gen_response, "content", "") or ""
-            sql_template = self.extract_sql_from_response(raw_sql)
-
-            if not sql_template:
-                previous_sql, error_message = raw_sql, "LLM returned empty or non-SQL output"
-                logger.warning(f"  [{section_name}] attempt {attempt+1}: {error_message}")
-                continue
-
-            if "{date_from_clause}" not in sql_template or "{date_to_clause}" not in sql_template:
-                previous_sql = sql_template
-                error_message = (
-                    "SQL is missing required placeholders. Every WHERE clause on the primary "
-                    "call-records table must include 'WHERE 1=1 {date_from_clause} {date_to_clause}'. "
-                    "Both placeholders must appear literally in the SQL."
-                )
-                logger.warning(f"  [{section_name}] attempt {attempt+1}: missing placeholders")
-                continue
-
-            try:
-                sql_no_dates = sql_template.format(date_from_clause="", date_to_clause="")
-                sql_with_dates = sql_template.format(
-                    date_from_clause=f"AND call_end_utc >= '{sample_date_from}'",
-                    date_to_clause=f"AND call_end_utc <= '{sample_date_to} 23:59:59'",
-                )
-            except (KeyError, IndexError) as fmt_err:
-                previous_sql = sql_template
-                error_message = (
-                    f"SQL contained unrecognised placeholders. Only {{date_from_clause}} and "
-                    f"{{date_to_clause}} are permitted. Format error: {fmt_err}"
-                )
-                logger.warning(f"  [{section_name}] attempt {attempt+1}: {error_message}")
-                continue
-
-            no_dates_result = await asyncio.get_running_loop().run_in_executor(_get_db_thread_pool(), self.execute, sql_no_dates)
-            if not no_dates_result.success:
-                previous_sql = sql_template
-                error_message = f"Execution with empty date placeholders failed: {no_dates_result.message or 'unknown error'}"
-                logger.warning(f"  [{section_name}] attempt {attempt+1}: {error_message}")
-                continue
-
-            no_dates_rows = no_dates_result.rows or []
-            if len(no_dates_rows) == 0 and not allow_zero_rows:
-                previous_sql = sql_template
-                error_message = "SQL executed without dates but returned 0 rows"
-                logger.warning(f"  [{section_name}] attempt {attempt+1}: {error_message}")
-                continue
-
-            with_dates_result = await asyncio.get_running_loop().run_in_executor(_get_db_thread_pool(), self.execute, sql_with_dates)
-            if not with_dates_result.success:
-                previous_sql = sql_template
-                error_message = f"Execution with sample date placeholders failed: {with_dates_result.message or 'unknown error'}"
-                logger.warning(f"  [{section_name}] attempt {attempt+1}: {error_message}")
-                continue
-
-            logger.info(
-                f"  [{section_name}] attempt {attempt+1}: PASSED — "
-                f"{len(no_dates_rows)} rows (no dates), {len(with_dates_result.rows or [])} rows (with sample dates)"
-            )
-            return sql_template
-
-        return ""
-
-    async def build_prebuilt_sql(self):
-        if not self.connected or not self.schema:
-            raise RuntimeError("Cannot build prebuilt SQL — DB not ready")
-
-        llm = get_chat_model("TEXT_TO_SQL_MODEL", temperature=0.0)
-        if not llm:
-            raise RuntimeError("LLM unavailable for prebuilt SQL generation")
-
-        schema_json = json.dumps(self.get_qualified_schema_for_prompts())
-        business_guidelines = get_business_guidelines()
-
-        logger.info("Building prebuilt SQL for fixed report sections...")
-        failed_fixed = []
-        for section_name, section_desc in self.FIXED_SECTIONS.items():
-            sql = await self._generate_and_validate_sql(
-                llm, section_name, section_desc, schema_json, business_guidelines
-            )
-            if sql:
-                self.prebuilt_sql[section_name] = sql
-            else:
-                failed_fixed.append(section_name)
-                logger.error(f"  [{section_name}] FAILED after all retries")
-
-        if failed_fixed:
-            raise RuntimeError(
-                f"Prebuilt SQL generation failed for fixed sections: {failed_fixed}. "
-                "Service cannot start until all fixed sections have validated SQL."
-            )
-
-        logger.info(f"{len(self.prebuilt_sql)} of {len(self.FIXED_SECTIONS)} fixed sections prebuilt successfully")
-
-        primary_table = self.get_qualified_table(self.table_names[0]) if self.table_names else None
-        proposed_kpis: Dict[str, str] = {}
-
-        if not primary_table:
-            logger.warning("No tables available for KPI discovery sample queries")
-        else:
-            sample_queries = {
-                "distinct_departments": f"SELECT TRIM(department) AS department, COUNT(*) AS call_count FROM {primary_table} GROUP BY TRIM(department) ORDER BY call_count DESC LIMIT 20;",
-                "call_reason_samples": f"SELECT call_reason, COUNT(*) AS cnt FROM {primary_table} WHERE call_reason IS NOT NULL GROUP BY call_reason ORDER BY cnt DESC LIMIT 20;",
-                "numeric_stats": f"SELECT ROUND(AVG(call_duration_s)::numeric,1) AS avg_duration_s, ROUND(AVG(silence_percent)::numeric,1) AS avg_silence_pct, ROUND(AVG(overlap_interruption_count)::numeric,2) AS avg_interruptions, ROUND(AVG(hold_count_estimated)::numeric,2) AS avg_holds, ROUND(AVG(first_agent_response_s)::numeric,2) AS avg_first_response_s FROM {primary_table};",
-                "supervisor_breakdown": f"SELECT supervisor_name, COUNT(*) AS calls, ROUND(AVG(talk_ratio_agent_pct)::numeric,1) AS avg_agent_talk_pct FROM {primary_table} WHERE supervisor_name IS NOT NULL GROUP BY supervisor_name ORDER BY calls DESC LIMIT 10;",
-            }
-
-            sample_results = {}
-            for key, sql in sample_queries.items():
-                result = await asyncio.get_running_loop().run_in_executor(_get_db_thread_pool(), self.execute, sql)
-                sample_results[key] = result.rows[:20] if result.success and result.rows else []
-
-            discovery_prompt = KPI_DISCOVERY_PROMPT.format(
-                schema=schema_json,
-                business_guidelines=business_guidelines,
-                sample_data=json.dumps(sample_results, default=str, indent=2),
-            )
-            disc_response = await llm.ainvoke(discovery_prompt)
-            disc_content = getattr(disc_response, "content", "").strip()
-            if disc_content.startswith("```"):
-                disc_content = disc_content.split("```")[1]
-                if disc_content.startswith("json"):
-                    disc_content = disc_content[4:]
-                disc_content = disc_content.strip()
-
-            try:
-                proposed_kpis = json.loads(disc_content)
-            except json.JSONDecodeError as e:
-                logger.warning(f"Extra KPI discovery parse failed: {e}. Skipping extra KPIs.")
-
-        skipped_extra_kpis = []
-        for kpi_name, kpi_desc in proposed_kpis.items():
-            if not isinstance(kpi_name, str) or not isinstance(kpi_desc, str):
-                continue
-            if kpi_name not in self.extra_kpi_descriptions:
-                try:
-                    sql = await self._generate_and_validate_sql(
-                        llm, kpi_name, kpi_desc, schema_json, business_guidelines,
-                        allow_zero_rows=True,
-                    )
-                except Exception as e:
-                    sql = ""
-                    logger.warning(f"  [{kpi_name}] extra KPI generation raised: {type(e).__name__}: {e}")
-                if sql:
-                    self.prebuilt_sql[kpi_name] = sql
-                    self.extra_kpi_names.append(kpi_name)
-                    self.extra_kpi_descriptions[kpi_name] = kpi_desc
-                    logger.info(f"  [{kpi_name}] extra KPI prebuilt")
-                else:
-                    skipped_extra_kpis.append(kpi_name)
-                    logger.warning(f"  [{kpi_name}] extra KPI skipped after retries — non-fatal, service will start without it")
-
-        if skipped_extra_kpis:
-            logger.warning(f"Skipped {len(skipped_extra_kpis)} extra KPI(s) that failed to validate: {skipped_extra_kpis}")
-
-        logger.info(
-            f"Prebuilt SQL ready: {len(self.prebuilt_sql)} total ({len(self.FIXED_SECTIONS)} fixed + {len(self.extra_kpi_names)} extra KPIs)"
-        )
-
-    async def execute_prebuilt_sql(
+    async def execute_prebuilt_sql_with_params(
         self,
         section_name: str,
-        date_from: Optional[str] = None,
-        date_to: Optional[str] = None,
+        params: Dict[str, str],
     ) -> "QueryExecutionResult":
+        """Execute a refund SQL template substituting {param_name} placeholders.
+
+        params: dict mapping placeholder name → safe literal value already escaped by caller.
+        """
         sql = self.prebuilt_sql.get(section_name)
         if not sql:
             return QueryExecutionResult(
                 success=False,
                 rows=None,
                 metadata={"section": section_name},
-                message=f"No prebuilt SQL found for section '{section_name}'.",
+                message=f"No prebuilt SQL found for section '{section_name}'. Run build_refund_sql() first.",
+            )
+        try:
+            sql_ready = sql
+            for key, val in params.items():
+                sql_ready = sql_ready.replace("{" + key + "}", val)
+        except Exception as e:
+            return QueryExecutionResult(
+                success=False,
+                rows=None,
+                metadata={"section": section_name},
+                message=f"Parameter substitution failed: {e}",
             )
 
-        date_from_clause = f"AND call_end_utc >= '{date_from}'" if date_from else ""
-        date_to_clause = f"AND call_end_utc <= '{date_to} 23:59:59'" if date_to else ""
-        sql = sql.format(date_from_clause=date_from_clause, date_to_clause=date_to_clause)
+        logger.info(f"[execute_prebuilt_sql_with_params] section={section_name} params={list(params.keys())} sql={sql_ready[:300]}")
 
-        logger.info(f"[execute_prebuilt_sql] section={section_name} date_from={date_from} date_to={date_to} sql={sql[:300]}")
+        return await asyncio.get_running_loop().run_in_executor(_get_db_thread_pool(), self.execute, sql_ready)
 
-        return await asyncio.get_running_loop().run_in_executor(_get_db_thread_pool(), self.execute, sql)
+    def extract_tables_schema(self, table_names: list) -> Dict[str, Any]:
+        schema = {}
+        if not self.engine:
+            return schema
+        with self.engine.connect() as conn:
+            for table_name in table_names:
+                col_result = conn.execute(text("""
+                    SELECT column_name, data_type, is_nullable, column_default
+                    FROM information_schema.columns
+                    WHERE table_schema = :schema_name AND table_name = :table_name
+                    ORDER BY ordinal_position
+                """), {
+                    "schema_name": self.db_schema_name or "public",
+                    "table_name": table_name
+                })
+                cols = [
+                    {"name": row[0], "type": row[1], "nullable": row[2] == "YES", "default": row[3]}
+                    for row in col_result
+                ]
+                if cols:
+                    qualified = f"{self.db_schema_name or 'public'}.{table_name}"
+                    schema[qualified] = cols
+        return schema
+
+    async def build_refund_sql(self) -> None:
+        if not self.connected:
+            logger.warning("Cannot build tool SQL — DB not ready")
+            return
+
+        tool_tables = config_settings.TOOL_SQL_TABLES_NAME
+        if not tool_tables:
+            logger.info("TOOL_SQL_TABLES_NAME not configured — skipping tool SQL generation")
+            return
+
+        llm = get_chat_model("TEXT_TO_SQL_MODEL", temperature=0.0)
+        if not llm:
+            logger.error("LLM unavailable for tool SQL generation")
+            return
+
+        tool_schema = self.extract_tables_schema(tool_tables)
+        if not tool_schema:
+            logger.error(f"Failed to extract tool table schema for: {tool_tables}")
+            return
+        schema_json = json.dumps(tool_schema)
+        business_guidelines = get_business_guidelines()
+
+        max_retries = 3
+        previous_attempt_block = ""
+
+        for attempt in range(max_retries):
+            prompt = TOOL_SQL_GENERATION_PROMPT.format(
+                database_type=config_settings.DATABASE_SERVICE_TYPE,
+                schema=schema_json,
+                business_guidelines=business_guidelines,
+                previous_attempt_block=previous_attempt_block,
+            )
+
+            logger.info(f"Tool SQL generation attempt {attempt+1}/{max_retries}...")
+            response = await llm.ainvoke(prompt)
+            raw_content = (getattr(response, "content", "") or "").strip()
+
+            if raw_content.startswith("```"):
+                raw_content = raw_content.split("```")[1]
+                if raw_content.startswith("json"):
+                    raw_content = raw_content[4:]
+                raw_content = raw_content.strip()
+
+            try:
+                generated = json.loads(raw_content)
+            except json.JSONDecodeError as e:
+                logger.warning(f"  attempt {attempt+1}: JSON parse failed — {e}")
+                previous_attempt_block = (
+                    f"PREVIOUS ATTEMPT FAILED:\nOUTPUT: {raw_content[:500]}\n"
+                    f"ERROR: Invalid JSON — {e}\nReturn valid JSON only.\n"
+                )
+                continue
+
+            if not isinstance(generated, dict):
+                previous_attempt_block = "PREVIOUS ATTEMPT FAILED:\nERROR: Output was not a JSON object.\n"
+                continue
+
+            if not generated:
+                previous_attempt_block = "PREVIOUS ATTEMPT FAILED:\nERROR: Empty JSON object returned.\n"
+                continue
+
+            failed_sections = []
+            for section_name, sql_raw in generated.items():
+                sql_template = sql_raw.strip().rstrip(";") + ";"
+
+                sample_sql = sql_template
+                for param, val in TOOL_SQL_SAMPLE_PARAMS.items():
+                    sample_sql = sample_sql.replace("{" + param + "}", val)
+
+                result = await asyncio.get_running_loop().run_in_executor(
+                    _get_db_thread_pool(), self.execute, sample_sql
+                )
+                if result.success:
+                    self.prebuilt_sql[section_name] = sql_template
+                    logger.info(f"  [{section_name}] PASSED — {len(result.rows or [])} rows")
+                else:
+                    failed_sections.append((section_name, result.message))
+                    logger.warning(f"  [{section_name}] FAILED — {result.message}")
+
+            if not failed_sections:
+                logger.info(f"All {len(generated)} tool SQL sections validated successfully")
+                return
+
+            errors_text = "\n".join(
+                f"- {name}: {err}" for name, err in failed_sections
+            )
+            previous_attempt_block = (
+                f"PREVIOUS ATTEMPT FAILED:\nThese sections had execution errors:\n{errors_text}\n"
+                "Regenerate ALL sections with corrections for the failed ones.\n"
+            )
+
+        logger.error(
+            f"Tool SQL generation failed after {max_retries} attempts. "
+            f"Sections ready: {len(self.prebuilt_sql)}"
+        )
+
+    def execute_write(self, sql: str) -> QueryExecutionResult:
+        """Execute a write statement (INSERT/UPDATE) on the refund tables.
+
+        Bypasses validate_query_text which blocks write operations.
+        Only used by approve_refund and deny_refund tools.
+        """
+        if not self.connected:
+            raise RuntimeError("Database not connected.")
+        try:
+            if config_settings.DATABASE_SERVICE_TYPE in (
+                DatabaseType.REDSHIFT.value, DatabaseType.POSTGRES.value
+            ):
+                with self.engine.connect() as conn:
+                    result = conn.execute(text(sql))
+                    conn.commit()
+                    cols = result.keys() if result.returns_rows else []
+                    rows = [dict(zip(cols, r)) for r in result.fetchall()] if result.returns_rows else []
+                return QueryExecutionResult(success=True, rows=rows, metadata={"row_count": len(rows)}, message="")
+            return QueryExecutionResult(success=False, rows=None, metadata={}, message="unsupported database type for write")
+        except Exception as e:
+            logger.error(f"execute_write error: {str(e)}", exc_info=True)
+            return QueryExecutionResult(success=False, rows=None, metadata={}, message=str(e))
 
     def close(self):
         if self.engine:
@@ -1140,9 +1026,9 @@ class DatabaseManager:
         self.schema_prompt = None
         self.few_shot_prompt = None
         self.prebuilt_sql = {}
-        self.extra_kpi_names = []
-        self.extra_kpi_descriptions = {}
+
         global _db_thread_pool
+
         if _db_thread_pool is not None:
             _db_thread_pool.shutdown(wait=False)
             _db_thread_pool = None
