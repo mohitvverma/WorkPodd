@@ -9,7 +9,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 import boto3
 from loguru import logger
 from opensearchpy import OpenSearch, AsyncOpenSearch, helpers, exceptions as opensearch_exceptions
-from opensearchpy import RequestsHttpConnection
+from opensearchpy import RequestsHttpConnection, AsyncHttpConnection, AWSV4SignerAsyncAuth
 from requests_aws4auth import AWS4Auth
 
 from langchain_core.documents import Document
@@ -53,6 +53,12 @@ class OpenSearchFactory:
             session_token=credentials.token,
         )
 
+    def _get_aws_async_auth(self) -> AWSV4SignerAsyncAuth:
+        region = config_settings.AWS_REGION_NAME
+        service = "aoss" if ".aoss." in self.host else "es"
+        credentials = boto3.Session().get_credentials()
+        return AWSV4SignerAsyncAuth(credentials, region, service)
+
     def get_client(self) -> OpenSearch:
         if OpenSearchFactory.client_instance is not None:
             return OpenSearchFactory.client_instance
@@ -90,10 +96,10 @@ class OpenSearchFactory:
         if config_settings.OPENSEARCH_AUTH_METHOD == "aws_sigv4":
             OpenSearchFactory.async_client_instance = AsyncOpenSearch(
                 hosts=[{"host": self.host, "port": self.port}],
-                http_auth=self._get_aws_auth(),
+                http_auth=self._get_aws_async_auth(),
                 use_ssl=True,
                 verify_certs=True,
-                connection_class=RequestsHttpConnection,
+                connection_class=AsyncHttpConnection,
                 timeout=self.timeout,
                 max_retries=self.max_retries,
                 retry_on_timeout=self.retry_on_timeout,
@@ -106,6 +112,7 @@ class OpenSearchFactory:
                 use_ssl=self.use_ssl,
                 verify_certs=self.verify_certs,
                 ssl_show_warn=False,
+                connection_class=AsyncHttpConnection,
                 timeout=self.timeout,
                 max_retries=self.max_retries,
                 retry_on_timeout=self.retry_on_timeout,
@@ -144,13 +151,22 @@ class OpenSearchFactory:
         dimension = self.resolve_vector_dimension()
 
         if self._is_serverless():
+            serverless_engine = config_settings.OPENSEARCH_VECTOR_ENGINE
+            if serverless_engine == "lucene":
+                serverless_engine = "faiss"
             body = {
+                "settings": {"index": {"knn": True}},
                 "mappings": {
                     "properties": {
                         self.text_field: {"type": "text"},
                         self.vector_field: {
                             "type": "knn_vector",
                             "dimension": dimension,
+                            "method": {
+                                "name": config_settings.OPENSEARCH_VECTOR_METHOD_NAME,
+                                "space_type": config_settings.OPENSEARCH_VECTOR_SPACE_TYPE,
+                                "engine": serverless_engine,
+                            },
                         },
                         "metadata": {"type": "object", "enabled": True},
                         "namespace": {"type": "keyword"},

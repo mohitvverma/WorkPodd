@@ -56,8 +56,6 @@ async def process_stream(
     tool_retry_counts = {}
     max_tool_retries = config_settings.TOOL_MAX_RETRIES_LIMIT
     answer_end_sent = False
-    deferred_answer_buffer = ""
-    answer_confirmed = False
 
     await websocket.send_json({
         "type": MESSAGE_TYPE_START,
@@ -247,13 +245,6 @@ async def process_stream(
                 tools_have_executed = True
                 final_answer_started = False
 
-                if deferred_answer_buffer:
-                    logger.info(
-                        f"Discarding deferred reasoning before tool call ({len(deferred_answer_buffer)} chars): {deferred_answer_buffer[:80]}"
-                    )
-                    deferred_answer_buffer = ""
-                    answer_confirmed = False
-
                 streamed_pre_tool = pre_tool_streamed_len > 0
 
                 if post_tool_buffer:
@@ -385,34 +376,6 @@ async def process_stream(
                     except Exception as e:
                         logger.debug(f"Could not extract usage from on_chat_model_end: {e}")
 
-                if not is_nested_in_tool and tools_have_executed and deferred_answer_buffer and not answer_confirmed:
-                    answer_confirmed = True
-                    final_answer_started = True
-                    logger.info(f"Flushing deferred answer buffer ({len(deferred_answer_buffer)} chars)")
-                    if not initial_ack_cleared:
-                        initial_ack_cleared = True
-                        try:
-                            await websocket.send_json({
-                                "type": "stream",
-                                "content_type": "agent_thinking",
-                                "message": ""
-                            })
-                        except Exception:
-                            pass
-                    if not start:
-                        await websocket.send_json({
-                            "type": MESSAGE_TYPE_START,
-                            "content_type": CONTENT_TYPE_ANSWER,
-                            "message": ""
-                        })
-                        start = True
-                    await websocket.send_json({
-                        "type": "stream",
-                        "content_type": None,
-                        "message": deferred_answer_buffer
-                    })
-                    deferred_answer_buffer = ""
-
                 if not is_nested_in_tool and final_answer_started and start and not answer_end_sent:
                     answer_end_sent = True
                     logger.info("Ending answer stream (eager, on_chat_model_end)")
@@ -434,7 +397,6 @@ async def process_stream(
                 if tool_name_end not in tools_name:
                     logger.debug(f"Skipping non-UI tool end: {tool_name_end}")
                     continue
-
 
                 final_answer_started = False
 
@@ -625,10 +587,6 @@ async def process_stream(
                             "content_type": None,
                             "message": content
                         })
-                    continue
-
-                if not answer_confirmed:
-                    deferred_answer_buffer += content
                     continue
 
                 if not final_answer_started:

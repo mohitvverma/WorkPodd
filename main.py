@@ -164,6 +164,8 @@ app.include_router(ingestion_router)
 async def text_to_speech(request: dict):
     """Stream edge-tts audio for the given text. Returns MP3 audio stream."""
     import edge_tts
+    from edge_tts.exceptions import NoAudioReceived
+    from fastapi import Response
     from fastapi.responses import StreamingResponse
 
     text = request.get("text", "").strip()
@@ -172,15 +174,27 @@ async def text_to_speech(request: dict):
     if len(text) > 5000:
         text = text[:5000]
 
+    if not any(ch.isalnum() for ch in text):
+        return Response(status_code=204)
+
     voice = config_settings.TTS_VOICE
 
-    async def generate():
-        communicate = edge_tts.Communicate(text, voice)
+    communicate = edge_tts.Communicate(text, voice)
+    audio = bytearray()
+    try:
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
-                yield chunk["data"]
+                audio.extend(chunk["data"])
+    except NoAudioReceived:
+        return Response(status_code=204)
+    except Exception as exc:
+        logger.error(f"TTS generation failed: {type(exc).__name__}: {exc}")
+        raise HTTPException(status_code=502, detail="TTS generation failed")
 
-    return StreamingResponse(generate(), media_type="audio/mpeg")
+    if not audio:
+        return Response(status_code=204)
+
+    return Response(content=bytes(audio), media_type="audio/mpeg")
 
 
 @app.post("/presigned-url")

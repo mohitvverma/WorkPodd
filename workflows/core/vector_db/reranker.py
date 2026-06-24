@@ -107,6 +107,7 @@ class Reranker:
                     queries=[{"type": "TEXT", "textQuery": {"text": query}}],
                     sources=text_sources,
                     rerankingConfiguration={
+                        "type": "BEDROCK_RERANKING_MODEL",
                         "bedrockRerankingConfiguration": {
                             "modelConfiguration": {
                                 "modelArn": f"arn:aws:bedrock:{config_settings.AWS_REGION_NAME}::foundation-model/{config_settings.RERANKER_MODEL_ID}"

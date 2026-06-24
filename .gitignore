@@ -1,3 +1,5 @@
 .claude
 .env
 /.remember/
+/ai_module/
+/webapp-build/

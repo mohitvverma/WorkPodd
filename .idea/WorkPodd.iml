@@ -7,6 +7,8 @@
       <excludeFolder url="file://$MODULE_DIR$/.remember/logs" />
       <excludeFolder url="file://$MODULE_DIR$/.remember/tmp" />
       <excludeFolder url="file://$MODULE_DIR$/.venv" />
+      <excludeFolder url="file://$MODULE_DIR$/ai_module" />
+      <excludeFolder url="file://$MODULE_DIR$/webapp-build" />
     </content>
     <orderEntry type="jdk" jdkName="Python 3.13 (WorkPodd)" jdkType="Python SDK" />
     <orderEntry type="sourceFolder" forTests="false" />

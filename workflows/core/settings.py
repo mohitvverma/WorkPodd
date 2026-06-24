@@ -255,6 +255,7 @@ class Settings(BaseSettings):
     TOOL_SQL_TABLES_NAME: List[str] = []
 
     POLICY_OPENSEARCH_INDEX_NAME: str = os.environ.get("POLICY_OPENSEARCH_INDEX_NAME", "test_wp")
+    POLICY_OPENSEARCH_NAMESPACE: str = os.environ.get("POLICY_OPENSEARCH_NAMESPACE", "shopassist")
     POLICY_S3_BUCKET: str = os.environ.get("POLICY_S3_BUCKET", "mohit-temp")
     POLICY_S3_PREFIX: str = os.environ.get("POLICY_S3_PREFIX", "policy-documents/")
 

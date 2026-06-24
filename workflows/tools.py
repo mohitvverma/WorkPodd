@@ -89,7 +89,7 @@ async def search_knowledge_base(
                 query=query.strip(),
                 top_k=resolved_top_k,
                 index_name=index_name,
-                namespace=None,
+                namespace=config_settings.POLICY_OPENSEARCH_NAMESPACE,
             ),
             timeout=30.0
         )

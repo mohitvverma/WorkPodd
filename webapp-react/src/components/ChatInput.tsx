@@ -35,22 +35,34 @@ export const ChatInput: React.FC = memo(() => {
     const wasStreaming = prevStreamingRef.current;
     prevStreamingRef.current = isStreaming;
 
+    // Stream just started: begin watching only if voice is on.
     if (!wasStreaming && isStreaming && voiceEnabled) {
       streamingTts.start();
     }
-
-    if (wasStreaming && !isStreaming && !voiceEnabled) {
-      streamingTts.stop();
-    }
+    // Stream just ended (natural completion OR user pressed stop): the watcher
+    // stops polling on its own, but we still finalize so in-flight fetches and
+    // queued audio for THIS turn are flushed/cleaned regardless of voice state.
+    // start() flushes the remaining text before tearing down.
   }, [isStreaming, voiceEnabled]);
 
   useEffect(() => {
+    // Toggling voice off mid-turn must immediately silence playback and abort
+    // pending fetches. Toggling on mid-stream starts watching from the current
+    // point (it will speak the remainder, not what already streamed).
     if (!voiceEnabled) {
       streamingTts.stop();
     } else if (isStreaming) {
       streamingTts.start();
     }
   }, [voiceEnabled]);
+
+  // Hard stop on unmount or when the active conversation changes — prevents
+  // audio from one conversation bleeding into another, and aborts fetches.
+  useEffect(() => {
+    return () => {
+      streamingTts.stop();
+    };
+  }, [currentConversationId]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -122,7 +134,10 @@ export const ChatInput: React.FC = memo(() => {
           {isStreaming ? (
             <button
               type="button"
-              onClick={() => websocketService.sendCancel()}
+              onClick={() => {
+                streamingTts.stop();
+                websocketService.sendCancel();
+              }}
               aria-label="Stop generation"
               className="m-2 p-2.5 bg-red-500 hover:bg-red-600 text-white rounded-xl transition-colors"
             >

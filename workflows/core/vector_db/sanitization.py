@@ -8,7 +8,7 @@ def sanitize_index_name(name: str, db_type: str = "opensearch") -> str:
         index_name = name.lower()
         index_name = index_name.replace(" ", "_")
 
-        index_name = re.sub(r'[^a-z0-9-]', '-', index_name)
+        index_name = re.sub(r'[^a-z0-9_-]', '-', index_name)
 
         if index_name and not index_name[0].isalpha():
             index_name = 'p' + index_name
