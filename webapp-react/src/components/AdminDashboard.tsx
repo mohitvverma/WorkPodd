@@ -237,8 +237,8 @@ export const AdminDashboard: React.FC = () => {
 
   const basePath = import.meta.env.BASE_URL.replace(/\/$/, '');
 
-  const fetchDecisions = useCallback(async () => {
-    setLoadingDecisions(true);
+  const fetchDecisions = useCallback(async (showLoading: boolean) => {
+    if (showLoading) setLoadingDecisions(true);
     setDecisionError(null);
     try {
       const res = await fetch(`${basePath}/workflows/refunds/decisions?limit=200`);
@@ -252,8 +252,8 @@ export const AdminDashboard: React.FC = () => {
     }
   }, [basePath]);
 
-  const fetchTraces = useCallback(async () => {
-    setLoadingTraces(true);
+  const fetchTraces = useCallback(async (showLoading: boolean) => {
+    if (showLoading) setLoadingTraces(true);
     setTraceError(null);
     try {
       const res = await fetch(`${basePath}/workflows/traces?limit=20`);
@@ -267,17 +267,18 @@ export const AdminDashboard: React.FC = () => {
     }
   }, [basePath]);
 
-  const refreshAll = useCallback(() => {
-    fetchDecisions();
-    fetchTraces();
+  const refreshAll = useCallback((showLoading = false) => {
+    fetchDecisions(showLoading);
+    fetchTraces(showLoading);
     setLastRefreshed(new Date());
   }, [fetchDecisions, fetchTraces]);
 
   useEffect(() => {
-    refreshAll();
-    const interval = setInterval(refreshAll, 20000);
+    refreshAll(true);
+    const interval = setInterval(() => refreshAll(false), 10000);
     return () => clearInterval(interval);
-  }, [refreshAll]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const filtered = filterDecision === 'all'
     ? decisions
@@ -310,7 +311,7 @@ export const AdminDashboard: React.FC = () => {
               className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium transition-colors">
               <ExternalLink className="w-4 h-4" /> Open in LangSmith
             </a>
-            <button type="button" onClick={refreshAll}
+            <button type="button" onClick={() => refreshAll(true)}
               disabled={loadingDecisions || loadingTraces}
               className="flex items-center gap-1.5 px-3 py-1.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-sm text-gray-700 dark:text-gray-300 hover:bg-gray-50 transition-colors disabled:opacity-50">
               <RefreshCw className={`w-4 h-4 ${loadingDecisions || loadingTraces ? 'animate-spin' : ''}`} />
@@ -339,7 +340,7 @@ export const AdminDashboard: React.FC = () => {
           <div className="flex items-center gap-2 mb-4">
             <Activity className="w-5 h-5 text-blue-600" />
             <h3 className="text-base font-semibold text-gray-900 dark:text-gray-100">Live Reasoning Traces</h3>
-            <span className="text-xs text-gray-400">(powered by LangSmith — auto-refreshes every 20s)</span>
+            <span className="text-xs text-gray-400">(powered by LangSmith — auto-refreshes every 10s)</span>
           </div>
 
           {traceError && (

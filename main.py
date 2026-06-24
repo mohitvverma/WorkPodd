@@ -21,7 +21,6 @@ from workflows.auth.db import close_auth_db, init_auth_db
 from workflows.auth.routes import router as auth_router
 from workflows.core import db_connector
 from workflows.core.db.client import initialize_pools
-from workflows.core.db.rds_startup import ensure_rds_instance_available
 from workflows.core.ingestion.routes import router as ingestion_router
 from workflows.core.settings import config_settings
 from workflows.graphs import create_graph
@@ -37,10 +36,6 @@ logger.add(sys.stderr, diagnose=False, backtrace=True, level="INFO")
 warnings.filterwarnings("ignore", category=ResourceWarning)
 sys.path.insert(0, str(Path(__file__).parent))
 
-# RDS check at module level — runs before any DB connection is attempted
-if not ensure_rds_instance_available():
-    logger.error("RDS instance unavailable — cannot start")
-    sys.exit(1)
 
 
 def _is_docker() -> bool:
