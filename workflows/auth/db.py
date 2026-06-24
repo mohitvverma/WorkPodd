@@ -1,8 +1,3 @@
-"""
-MongoDB client for authentication user storage.
-Call `init_auth_db()` once at application startup and `close_auth_db()` on shutdown.
-"""
-
 from datetime import datetime
 from typing import Optional
 
