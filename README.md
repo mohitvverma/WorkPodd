@@ -35,14 +35,13 @@ Full audit log with 37 decisions, LangSmith reasoning traces with cost/latency, 
 6. [Environment Setup](#environment-setup)
 7. [Installation](#installation)
 8. [Running the Application](#running-the-application)
-9. [RDS Instance Management](#rds-instance-management)
-10. [Policy Ingestion](#policy-ingestion)
-11. [Demo Credentials](#demo-credentials)
-12. [Features](#features)
-13. [Project Structure](#project-structure)
-14. [API Endpoints](#api-endpoints)
-15. [Policy Retrieval (RAG Pipeline)](#policy-retrieval-rag-pipeline)
-16. [CRM Data Model](#crm-data-model)
+9. [Policy Ingestion](#policy-ingestion)
+10. [Demo Credentials](#demo-credentials)
+11. [Features](#features)
+12. [Project Structure](#project-structure)
+13. [API Endpoints](#api-endpoints)
+14. [Policy Retrieval (RAG Pipeline)](#policy-retrieval-rag-pipeline)
+15. [CRM Data Model](#crm-data-model)
 
 ---
 
@@ -75,8 +74,8 @@ ShopAssist AI is a full-stack AI refund agent built with:
               +--------------+   +------+------+   +-------------+
               |                  |             |                  |
     +---------▼--------+ +------▼------+ +----▼----+   +---------▼--------+
-    | LangGraph Agent  | |  OpenSearch | | AWS RDS |   |   LangSmith      |
-    | (ReAct Cycle)    | |  Serverless | | Postgres|   |  (Tracing)       |
+    | LangGraph Agent  | |  OpenSearch | | Postgres|   |   LangSmith      |
+    | (ReAct Cycle)    | |  Serverless | |   DB    |   |  (Tracing)       |
     |                  | |  (Policy    | | (CRM +  |   +------------------+
     | Claude Sonnet 4  | |   Vector DB)| | Orders) |
     | via AWS Bedrock  | +-------------+ +---------+
@@ -209,20 +208,27 @@ Server → Client (stream events):
   { type: "end",    content_type: "answer" }                                   # turn complete
 ```
 
-### TTS Pipeline
+### Voice Pipeline (full loop)
 
 ```
-Streaming tokens → sentence boundary detection (min 20 chars)
-    → parallel /tts POST per sentence (edge-tts → MP3)
-    → ordered audio queue (monotonic sequence numbers)
-    → sequential playback (strict in-order, skip failed chunks)
+┌─── Speech-to-Text (Input) ───┐       ┌─── Text-to-Speech (Output) ───┐
+│                               │       │                                │
+│ User clicks mic               │       │ Streaming tokens arrive        │
+│   → browser requests mic      │       │   → sentence boundary detect   │
+│   → Web Speech API starts     │       │   → parallel /tts POST per     │
+│   → interim transcription     │       │     sentence (edge-tts → MP3)  │
+│   → final text in input       │       │   → ordered audio queue        │
+│   → user presses Enter        │       │     (monotonic seq numbers)    │
+│                               │       │   → sequential playback        │
+└───────────────────────────────┘       └────────────────────────────────┘
 ```
 
 Key behaviors:
 - Content resets (acknowledgement wiped mid-turn) are detected — offset resyncs, no prefix drop
 - Stop button immediately silences playback and aborts pending fetches
-- Conversation switch aborts all in-flight audio
+- Conversation switch aborts all in-flight audio and active mic recording
 - Backend returns 204 for unspeakable content (symbols only) — frontend skips gracefully
+- Mic auto-stops when: user types, user submits, agent starts streaming, conversation switches
 
 ---
 
@@ -235,7 +241,7 @@ Key behaviors:
 | Reranking | Cohere Rerank v3.5 (Bedrock) | Result relevance scoring |
 | Agent Framework | LangGraph 1.2.6 | ReAct cycle orchestration |
 | Vector DB | OpenSearch Serverless (AOSS) | Policy storage + hybrid search |
-| Relational DB | AWS RDS PostgreSQL | CRM, orders, refund decisions |
+| Relational DB | PostgreSQL | CRM, orders, refund decisions |
 | Backend | FastAPI 0.138 + Uvicorn | REST + WebSocket server |
 | Frontend | React 18 + TypeScript + Tailwind CSS | Chat UI + Admin dashboard |
 | State Mgmt | Zustand | Frontend state |
@@ -254,8 +260,8 @@ Key behaviors:
 - **AWS Account** with:
   - Bedrock model access enabled for: Claude Sonnet 4, Amazon Titan Embed Text v2, Cohere Rerank v3.5
   - OpenSearch Serverless collection (type: VECTORSEARCH)
-  - RDS PostgreSQL instance (with the CRM schema seeded)
-  - IAM credentials with permissions for: bedrock, bedrock-agent-runtime, aoss, rds, s3
+  - PostgreSQL instance (with the CRM schema seeded — can be any PostgreSQL 14+)
+  - IAM credentials with permissions for: bedrock, bedrock-agent-runtime, aoss, s3
 - **LangSmith account** (optional but recommended for traces)
 
 ---
@@ -270,8 +276,8 @@ AWS_ACCESS_KEY_ID=your_aws_access_key
 AWS_SECRET_ACCESS_KEY=your_aws_secret_key
 AWS_REGION_NAME=us-east-1
 
-# ─── PostgreSQL (RDS) ───
-POSTGRES_HOST=your-instance.region.rds.amazonaws.com
+# ─── PostgreSQL ───
+POSTGRES_HOST=your-postgres-host.example.com
 POSTGRES_PORT=5432
 POSTGRES_DATABASE=test
 POSTGRES_USER=postgres
@@ -298,7 +304,7 @@ LANGSMITH_TRACING=true
 
 # ─── Checkpointing (conversation persistence) ───
 CHECKPOINT_TYPE=postgres
-CHECKPOINT_POSTGRES_HOST=your-instance.region.rds.amazonaws.com
+CHECKPOINT_POSTGRES_HOST=your-postgres-host.example.com
 CHECKPOINT_POSTGRES_PORT=5432
 CHECKPOINT_POSTGRES_DATABASE=test
 CHECKPOINT_POSTGRES_USER=postgres
@@ -363,24 +369,11 @@ python main.py
 5. Starts Uvicorn on **http://localhost:8000**
 
 **First-time setup checklist:**
-- [ ] RDS instance is running and accessible (start it manually — see below)
+- [ ] PostgreSQL database is running and accessible
 - [ ] Database schema is seeded (customers, orders tables with 15 profiles + 16 orders)
 - [ ] OpenSearch Serverless collection exists with the policy index
 - [ ] Policy PDF has been ingested (upload via the Admin sidebar once the app is running)
 - [ ] `.env` is filled with all required values
-
----
-
-## RDS Instance Management
-
-The RDS instance is managed manually. A standalone utility is provided:
-
-```bash
-# Start the RDS instance before running the app
-python rds_startup.py
-```
-
-This checks the RDS instance status and starts it if stopped, polling until available. Set `RDS_INSTANCE_IDENTIFIER` in your `.env` for it to work.
 
 ---
 
@@ -414,7 +407,9 @@ This creates the vector index (`test_wp`) with namespace `shopassist`. The agent
 - Tool execution cards showing each workflow step with status indicators
 - Conversation history in the sidebar (persisted via LangGraph checkpointing)
 - Quick-start example prompts on the welcome screen
-- Voice mode (TTS) — toggle to hear the agent's responses
+- **Microphone voice input (STT)** — click the mic button to speak; browser transcribes speech to text in real-time (Web Speech API, works in Chrome/Edge)
+- **Voice output (TTS)** — toggle speaker icon to hear the agent's responses spoken aloud
+- Full voice conversation loop: speak → agent processes → agent speaks back
 - Dark mode support
 - Response timing display (time-to-first-byte / total)
 
@@ -449,13 +444,22 @@ This creates the vector index (`test_wp`) with namespace `shopassist`. The agent
 - Manual refresh button for immediate updates
 - "View reasoning" expands the full step-by-step policy evaluation trace
 
-### Voice (TTS)
+### Voice Pipeline (STT + TTS)
+**Speech-to-Text (Microphone Input):**
+- Browser-native Web Speech API (no extra backend or API key needed)
+- Real-time interim transcription displayed in the input field as user speaks
+- Auto-stops on silence (non-continuous mode)
+- Graceful fallback: mic button hidden if browser doesn't support STT (e.g. Firefox)
+- Edge cases handled: permission denied (no flash), typing stops mic, submit stops mic, streaming starts stops mic, rapid double-click prevented, conversation-switch cleanup
+
+**Text-to-Speech (Voice Output):**
 - Sentence-level streaming — audio starts while the response is still generating
-- Ordered playback with parallel fetches (no out-of-order speech)
+- Ordered playback with parallel fetches (monotonic sequence numbers — no out-of-order speech)
 - Synced with on-screen text (no prefix drop, no duplication)
 - Immediate silence on Stop button press
 - Graceful handling of unspeakable content (symbols, empty text → 204 skip)
 - Conversation-switch cleanup prevents audio bleed
+- Backend buffered response (not streaming) for clean error handling
 
 ---
 
@@ -464,7 +468,6 @@ This creates the vector index (`test_wp`) with namespace `shopassist`. The agent
 ```
 WorkPodd/
 ├── main.py                          # FastAPI app, /tts endpoint, React build, startup
-├── rds_startup.py                   # Standalone: RDS instance start utility
 ├── requirements.txt                 # Python dependencies (pinned versions)
 ├── .env                             # Environment variables (not committed)
 ├── screenshots/                     # UI screenshots for this README
