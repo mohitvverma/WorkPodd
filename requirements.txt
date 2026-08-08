@@ -13,7 +13,7 @@ langchain-community==0.4.2
 langchain-text-splitters==1.1.2
 langgraph==1.2.6
 langgraph-checkpoint-postgres==3.1.0
-langgraph-checkpoint-sqlite==3.1.0
+langgraph-checkpoint-sqlite==3.1.1
 
 # AWS
 boto3==1.43.34
